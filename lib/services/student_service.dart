@@ -14,11 +14,13 @@ class StudentService extends ChangeNotifier {
   String? errorMessage;
 
   StudentProfile? student;
+  bool isHolidayToday = false;
   List<StudentAssignment> assignments = [];
   List<StudentGrade> grades = [];
   List<StudentSchedule> schedules = [];
   List<StudentAnnouncement> announcements = [];
   List<StudentAttendance> attendance = [];
+  List<Map<String, dynamic>> examAgendas = [];
 
   Timer? _autoRefreshTimer;
   SupabaseClient get _client => Supabase.instance.client;
@@ -139,12 +141,40 @@ class StudentService extends ChangeNotifier {
 
   Future<void> _loadAcademicData(StudentProfile s) async {
     await Future.wait([
+      _loadHolidayStatus(),
       _loadAssignments(s),
       _loadGrades(s.id),
       _loadSchedules(s.classId),
       _loadAnnouncements(s.classId),
       _loadAttendance(s.id),
+      _loadExamAgendas(s.classId),
     ]);
+  }
+
+  Future<void> _loadHolidayStatus() async {
+    final now = DateTime.now();
+    final today =
+        '${now.year.toString().padLeft(4, '0')}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')}';
+    final row = await _client
+        .from('holidays')
+        .select('id')
+        .eq('holiday_date', today)
+        .maybeSingle();
+    isHolidayToday = row != null;
+  }
+
+  Future<void> _loadExamAgendas(String? classId) async {
+    if (classId == null) {
+      examAgendas = [];
+      return;
+    }
+    final rows = await _client
+        .from('teacher_notes')
+        .select('id, note_date, note_time, title, content')
+        .eq('class_id', classId)
+        .eq('is_exam_agenda', true)
+        .order('note_date', ascending: true);
+    examAgendas = (rows as List).map((e) => Map<String, dynamic>.from(e as Map)).toList();
   }
 
   Future<void> _loadAssignments(StudentProfile s) async {
@@ -155,14 +185,14 @@ class StudentService extends ChangeNotifier {
     final nowIso = DateTime.now().toUtc().toIso8601String();
     final rows = await _client
         .from('assignments')
-        .select('id, subject, title, description, attachment_url, release_at, due_at, teachers(full_name)')
+        .select('id, subject, title, description, attachment_url, release_at, due_at, allow_late, teachers(full_name)')
         .eq('class_id', s.classId!)
         .lte('release_at', nowIso)
         .order('due_at', ascending: true);
 
     final subRows = await _client
         .from('assignment_submissions')
-        .select('assignment_id, answer_text, score, feedback')
+        .select('assignment_id, answer_text, attachment_url, is_late, score, feedback')
         .eq('student_id', s.id);
 
     final subMap = <String, Map<String, dynamic>>{};
@@ -185,8 +215,11 @@ class StudentService extends ChangeNotifier {
             ? DateTime.parse(m['release_at'].toString()).toLocal()
             : DateTime.now(),
         dueAt: DateTime.parse(m['due_at'].toString()).toLocal(),
+        allowLate: (m['allow_late'] ?? false) as bool,
         teacherName: (t?['full_name'] ?? 'Guru') as String,
         myAnswer: sub?['answer_text'] as String?,
+        myAttachmentUrl: sub?['attachment_url'] as String?,
+        myIsLate: (sub?['is_late'] ?? false) as bool,
         myScore: sub?['score'] != null ? (sub!['score'] as num).toDouble() : null,
         myFeedback: sub?['feedback'] as String?,
       );
@@ -251,20 +284,36 @@ class StudentService extends ChangeNotifier {
         .toList();
   }
 
+  Future<Map<String, dynamic>> scanKioskQr(String qrPayload) async {
+    final s = student;
+    if (s == null) return {'ok': false, 'message': 'Belum login.'};
+    final res = await _client.rpc('verify_kiosk_qr_scan', params: {
+      'p_payload': qrPayload.trim(),
+      'p_actor_type': 'student',
+      'p_actor_id': s.id,
+    });
+    await refreshAll();
+    return Map<String, dynamic>.from(res as Map);
+  }
+
   Future<void> submitAssignment({
     required StudentAssignment assignment,
     required String answerText,
+    String? attachmentUrl,
   }) async {
     final s = student;
     if (s == null) return;
     if (assignment.isLocked) {
-      throw Exception('Waktu pengumpulan sudah lewat (auto-lock).');
+      throw Exception('Tugas sudah terkunci.');
     }
+    final isLate = DateTime.now().isAfter(assignment.dueAt);
     await _client.from('assignment_submissions').upsert(
       {
         'assignment_id': assignment.id,
         'student_id': s.id,
         'answer_text': answerText.trim(),
+        'attachment_url': attachmentUrl ?? assignment.myAttachmentUrl,
+        'is_late': isLate,
         'submitted_at': DateTime.now().toUtc().toIso8601String(),
       },
       onConflict: 'assignment_id,student_id',

@@ -3,148 +3,192 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Dashboard Staff Sekolah • SMA Negeri 1 Nusantara</title>
+  <title>Admin &amp; Layar QR • SMA Negeri 1 Nusantara</title>
   <link rel="stylesheet" href="style.css" />
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
   <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/qrcodejs@1.0.0/qrcode.min.js"></script>
 </head>
 <body>
-  <div class="layout">
+  <!-- 1. AUTH VIEW (Admin Pertama / Login Admin & Layar QR) -->
+  <div id="authView" class="auth-shell">
+    <div class="auth-card">
+      <div class="auth-head">
+        <img src="../icon-app/staff.png" alt="Admin" class="brand-icon" />
+        <div>
+          <h1>Portal Sekolah</h1>
+          <p id="authSubtitle">Masuk sebagai Admin atau Layar QR</p>
+        </div>
+      </div>
+
+      <div id="authAlert" class="toast error hidden"></div>
+
+      <form id="authForm" novalidate class="stack">
+        <div id="firstAdminNameWrap" class="field hidden">
+          <label>Nama Admin *</label>
+          <input type="text" id="authFullName" placeholder="Nama lengkap admin" />
+        </div>
+        <div class="field">
+          <label id="authUserLabel">Username *</label>
+          <input type="text" id="authUsername" required placeholder="Username admin / layar" />
+        </div>
+        <div class="field">
+          <label>PIN / Password *</label>
+          <input type="password" id="authPin" required placeholder="Minimal 4 karakter" />
+        </div>
+        <button type="submit" id="authSubmitBtn" class="btn btn-primary">Masuk</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- 2. KIOSK LAYAR QR VIEW -->
+  <div id="kioskView" class="kiosk-shell hidden">
+    <div class="kiosk-topbar">
+      <div>
+        <h1 id="kioskLabel">Layar Absensi QR</h1>
+        <p>Scan QR ini menggunakan aplikasi Murid atau Guru di HP</p>
+      </div>
+      <button id="kioskLogoutBtn" class="btn btn-outline">Keluar</button>
+    </div>
+    <div class="kiosk-center">
+      <div class="kiosk-qr-card">
+        <div id="kioskQrBox"></div>
+        <p class="kiosk-hint">QR berganti otomatis setiap 5 detik</p>
+      </div>
+    </div>
+  </div>
+
+  <!-- 3. ADMIN DASHBOARD VIEW -->
+  <div id="adminView" class="layout hidden">
     <aside class="sidebar">
       <div class="brand">
         <img src="../icon-app/staff.png" alt="Staff" class="brand-icon" />
         <div>
-          <h1>Portal Staff</h1>
-          <p>SMA Negeri 1 Nusantara</p>
+          <h1>Admin Sekolah</h1>
+          <p id="adminNameDisplay">Administrator</p>
         </div>
       </div>
 
       <nav class="nav">
-        <button class="nav-btn active" data-tab="excel">Upload Excel</button>
-        <button class="nav-btn" data-tab="siswa">Data Siswa</button>
+        <button class="nav-btn active" data-tab="pengaturan">Pengaturan &amp; Libur</button>
+        <button class="nav-btn" data-tab="mapel">Mapel</button>
         <button class="nav-btn" data-tab="guru">Data Guru</button>
         <button class="nav-btn" data-tab="kelas">Kelas &amp; Jadwal</button>
+        <button class="nav-btn" data-tab="siswa">Data Murid</button>
+        <button class="nav-btn" data-tab="layar">Akun Layar QR</button>
+        <button class="nav-btn" data-tab="excel">Upload Excel</button>
         <button class="nav-btn" data-tab="pengumuman">Pengumuman</button>
       </nav>
 
       <div class="sidebar-footer">
-        <span class="status-dot"></span>
-        <span id="connStatus">Terhubung ke Supabase</span>
+        <button id="adminLogoutBtn" class="btn btn-danger" style="width:100%">Keluar Admin</button>
       </div>
     </aside>
 
     <main class="main">
       <header class="topbar">
         <div>
-          <h2 id="pageTitle">Upload Data Excel</h2>
-          <p class="subtitle">Import massal atau kelola data siswa, guru, kelas, jadwal, dan pengumuman.</p>
+          <h2 id="pageTitle">Pengaturan Sekolah &amp; Hari Libur</h2>
+          <p class="subtitle">Kelola jam absensi, mapel, akun guru/murid/layar, jadwal, dan pengumuman.</p>
         </div>
-        <button id="refreshBtn" class="btn btn-outline">Muat Ulang Data</button>
+        <button id="refreshBtn" class="btn btn-outline">Muat Ulang</button>
       </header>
 
       <div id="toast" class="toast hidden"></div>
 
-      <!-- TAB 1: UPLOAD EXCEL -->
-      <section id="tab-excel" class="tab-panel active">
+      <!-- TAB: PENGATURAN & LIBUR -->
+      <section id="tab-pengaturan" class="tab-panel active">
         <div class="card">
-          <div class="card-head">
-            <h3>Import File Excel (.xlsx / .xls / .csv)</h3>
-            <div class="btn-group">
-              <button id="dlStudentTplBtn" class="btn btn-outline btn-sm">Download Template Siswa</button>
-              <button id="dlTeacherTplBtn" class="btn btn-outline btn-sm">Download Template Guru</button>
-            </div>
-          </div>
-
-          <div class="form-row">
+          <h3>Pengaturan Jam Absensi &amp; Hari Aktif</h3>
+          <form id="settingsForm" novalidate class="grid-form">
             <div class="field">
-              <label for="excelTarget">Jenis Data</label>
-              <select id="excelTarget">
-                <option value="students">Data Siswa (NISN, Nama, Kelas, PIN, Foto)</option>
-                <option value="teachers">Data Guru (NIP, Nama, Mapel, HP, PIN, Wali Kelas)</option>
-              </select>
+              <label>Jam Buka Absen *</label>
+              <input type="time" id="setOpen" required value="00:00" />
             </div>
             <div class="field">
-              <label for="excelFile">Pilih File Excel</label>
-              <input type="file" id="excelFile" accept=".xlsx,.xls,.csv" />
-            </div>
-          </div>
-
-          <p class="hint">
-            Kolom Siswa: <code>nisn</code>, <code>full_name</code>, <code>class_name</code>, <code>pin</code>, <code>photo_url</code> (opsional). Kelas baru otomatis dibuat jika belum ada.<br />
-            Kolom Guru: <code>nip</code>, <code>full_name</code>, <code>subject</code>, <code>phone</code>, <code>pin</code>, <code>homeroom_class_name</code> (opsional).
-          </p>
-
-          <div id="excelPreviewWrap" class="hidden">
-            <div class="preview-bar">
-              <span id="excelCountText">0 baris siap diimport</span>
-              <button id="importExcelBtn" class="btn btn-primary">Import ke Supabase</button>
-            </div>
-            <div class="table-wrap">
-              <table id="excelPreviewTable"></table>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      <!-- TAB 2: DATA SISWA -->
-      <section id="tab-siswa" class="tab-panel">
-        <div class="card">
-          <h3>Tambah / Perbarui Siswa</h3>
-          <form id="studentForm" class="grid-form">
-            <div class="field">
-              <label>NISN *</label>
-              <input type="text" id="stNisn" required placeholder="Masukkan NISN" />
+              <label>Jam Tutup Absen *</label>
+              <input type="time" id="setClose" required value="23:59" />
             </div>
             <div class="field">
-              <label>Nama Lengkap *</label>
-              <input type="text" id="stName" required placeholder="Nama lengkap siswa" />
+              <label>Batas Kuning Rekap (Tidak Hadir) *</label>
+              <input type="number" id="setYellow" required value="3" min="1" />
             </div>
             <div class="field">
-              <label>Kelas *</label>
-              <input type="text" id="stClass" list="classListOptions" required placeholder="Contoh: XI IPA 1" />
-              <datalist id="classListOptions"></datalist>
-            </div>
-            <div class="field">
-              <label>PIN Login *</label>
-              <input type="text" id="stPin" required value="123456" placeholder="PIN angka" />
+              <label>Batas Merah Rekap (Tidak Hadir) *</label>
+              <input type="number" id="setRed" required value="6" min="1" />
             </div>
             <div class="field full">
-              <label>URL Pasfoto (Opsional)</label>
-              <input type="url" id="stPhoto" placeholder="https://..." />
+              <label>Hari Aktif Absensi</label>
+              <div class="days-row">
+                <label class="chk"><input type="checkbox" name="activeDay" value="1" checked /> Senin</label>
+                <label class="chk"><input type="checkbox" name="activeDay" value="2" checked /> Selasa</label>
+                <label class="chk"><input type="checkbox" name="activeDay" value="3" checked /> Rabu</label>
+                <label class="chk"><input type="checkbox" name="activeDay" value="4" checked /> Kamis</label>
+                <label class="chk"><input type="checkbox" name="activeDay" value="5" checked /> Jumat</label>
+                <label class="chk"><input type="checkbox" name="activeDay" value="6" /> Sabtu</label>
+                <label class="chk"><input type="checkbox" name="activeDay" value="7" /> Minggu</label>
+              </div>
             </div>
             <div class="form-actions full">
-              <button type="submit" class="btn btn-primary">Simpan Siswa</button>
+              <button type="submit" class="btn btn-primary">Simpan Pengaturan</button>
             </div>
           </form>
         </div>
 
         <div class="card">
-          <div class="card-head">
-            <h3>Daftar Siswa (<span id="studentCount">0</span>)</h3>
-            <input type="search" id="studentSearch" class="search-input" placeholder="Cari NISN / nama / kelas..." />
-          </div>
-          <div class="table-wrap">
+          <h3>Hari Libur (Scan QR Ditolak)</h3>
+          <form id="holidayForm" novalidate class="grid-form">
+            <div class="field">
+              <label>Tanggal Libur *</label>
+              <input type="date" id="holDate" required />
+            </div>
+            <div class="field">
+              <label>Keterangan *</label>
+              <input type="text" id="holDesc" required placeholder="Contoh: Hari Libur Nasional" />
+            </div>
+            <div class="form-actions full">
+              <button type="submit" class="btn btn-primary">Tambah Hari Libur</button>
+            </div>
+          </form>
+          <div class="table-wrap" style="margin-top:14px">
             <table>
-              <thead>
-                <tr>
-                  <th>NISN</th>
-                  <th>Nama Lengkap</th>
-                  <th>Kelas</th>
-                  <th>Status</th>
-                  <th>Aksi</th>
-                </tr>
-              </thead>
-              <tbody id="studentTableBody"></tbody>
+              <thead><tr><th>Tanggal</th><th>Keterangan</th><th>Aksi</th></tr></thead>
+              <tbody id="holidayTableBody"></tbody>
             </table>
           </div>
         </div>
       </section>
 
-      <!-- TAB 3: DATA GURU -->
+      <!-- TAB: MAPEL -->
+      <section id="tab-mapel" class="tab-panel">
+        <div class="card">
+          <h3>Tambah Mata Pelajaran</h3>
+          <form id="subjectForm" novalidate class="grid-form">
+            <div class="field full">
+              <label>Nama Mata Pelajaran *</label>
+              <input type="text" id="subName" required placeholder="Contoh: Matematika" />
+            </div>
+            <div class="form-actions full">
+              <button type="submit" class="btn btn-primary">Simpan Mapel</button>
+            </div>
+          </form>
+        </div>
+        <div class="card">
+          <h3>Daftar Mata Pelajaran</h3>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Mata Pelajaran</th><th>Aksi</th></tr></thead>
+              <tbody id="subjectTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB: GURU -->
       <section id="tab-guru" class="tab-panel">
         <div class="card">
-          <h3>Tambah / Perbarui Guru</h3>
-          <form id="teacherForm" class="grid-form">
+          <h3>Tambah / Perbarui Akun Guru</h3>
+          <form id="teacherForm" novalidate class="grid-form">
             <div class="field">
               <label>NIY / NUPTK / NIP *</label>
               <input type="text" id="tcNip" required placeholder="Masukkan NIP/NIY" />
@@ -155,62 +199,51 @@
             </div>
             <div class="field">
               <label>Mata Pelajaran *</label>
-              <input type="text" id="tcSubject" required placeholder="Contoh: Matematika" />
-            </div>
-            <div class="field">
-              <label>Wali Kelas (Opsional)</label>
-              <input type="text" id="tcHomeroom" list="classListOptions" placeholder="Kosongkan jika bukan wali kelas" />
-            </div>
-            <div class="field">
-              <label>No. HP (Opsional)</label>
-              <input type="text" id="tcPhone" placeholder="08..." />
+              <input type="text" id="tcSubject" list="subjectListOptions" required placeholder="Pilih/ketik mapel" />
+              <datalist id="subjectListOptions"></datalist>
             </div>
             <div class="field">
               <label>PIN Login *</label>
-              <input type="text" id="tcPin" required value="123456" placeholder="PIN angka" />
+              <input type="text" id="tcPin" required value="123456" />
             </div>
-            <div class="field full">
-              <label>URL Pasfoto (Opsional)</label>
-              <input type="url" id="tcPhoto" placeholder="https://..." />
+            <div class="field">
+              <label>Wali Kelas (Opsional)</label>
+              <input type="text" id="tcHomeroom" list="classListOptions" placeholder="Kosongkan jika bukan wali" />
+            </div>
+            <div class="field">
+              <label>URL / File Pasfoto (Opsional)</label>
+              <input type="text" id="tcPhoto" placeholder="https://... atau pilih file di bawah" />
+              <input type="file" id="tcPhotoFile" accept="image/*" style="margin-top:4px" />
             </div>
             <div class="form-actions full">
               <button type="submit" class="btn btn-primary">Simpan Guru</button>
             </div>
           </form>
         </div>
-
         <div class="card">
           <h3>Daftar Guru (<span id="teacherCount">0</span>)</h3>
           <div class="table-wrap">
             <table>
-              <thead>
-                <tr>
-                  <th>NIP / NIY</th>
-                  <th>Nama Guru</th>
-                  <th>Mata Pelajaran</th>
-                  <th>Status Hari Ini</th>
-                  <th>Aksi</th>
-                </tr>
-              </thead>
+              <thead><tr><th>NIP</th><th>Nama</th><th>Mapel</th><th>Status</th><th>Aksi</th></tr></thead>
               <tbody id="teacherTableBody"></tbody>
             </table>
           </div>
         </div>
       </section>
 
-      <!-- TAB 4: KELAS & JADWAL -->
+      <!-- TAB: KELAS & JADWAL -->
       <section id="tab-kelas" class="tab-panel">
         <div class="two-col">
           <div class="card">
             <h3>Tambah Kelas</h3>
-            <form id="classForm" class="grid-form">
+            <form id="classForm" novalidate class="grid-form">
               <div class="field full">
                 <label>Nama Kelas *</label>
-                <input type="text" id="clName" required placeholder="Contoh: XI IPA 1" />
+                <input type="text" id="clName" required placeholder="Contoh: X-A" />
               </div>
               <div class="field">
                 <label>Tingkat *</label>
-                <input type="text" id="clGrade" required placeholder="Contoh: XI" />
+                <input type="text" id="clGrade" required placeholder="Contoh: X" />
               </div>
               <div class="field">
                 <label>Wali Kelas</label>
@@ -224,7 +257,7 @@
 
           <div class="card">
             <h3>Tambah Jadwal Pelajaran</h3>
-            <form id="scheduleForm" class="grid-form">
+            <form id="scheduleForm" novalidate class="grid-form">
               <div class="field">
                 <label>Kelas *</label>
                 <select id="scClass" required></select>
@@ -235,7 +268,7 @@
               </div>
               <div class="field">
                 <label>Mata Pelajaran *</label>
-                <input type="text" id="scSubject" required placeholder="Matematika" />
+                <input type="text" id="scSubject" list="subjectListOptions" required placeholder="Matematika" />
               </div>
               <div class="field">
                 <label>Hari *</label>
@@ -258,7 +291,7 @@
               </div>
               <div class="field full">
                 <label>Ruang</label>
-                <input type="text" id="scRoom" placeholder="R. 201" />
+                <input type="text" id="scRoom" placeholder="R. 101" />
               </div>
               <div class="form-actions full">
                 <button type="submit" class="btn btn-primary">Simpan Jadwal</button>
@@ -266,30 +299,132 @@
             </form>
           </div>
         </div>
-
         <div class="card">
           <h3>Daftar Kelas</h3>
           <div class="table-wrap">
             <table>
-              <thead>
-                <tr>
-                  <th>Kelas</th>
-                  <th>Tingkat</th>
-                  <th>Wali Kelas</th>
-                  <th>Aksi</th>
-                </tr>
-              </thead>
+              <thead><tr><th>Kelas</th><th>Tingkat</th><th>Wali Kelas</th><th>Aksi</th></tr></thead>
               <tbody id="classTableBody"></tbody>
             </table>
           </div>
         </div>
       </section>
 
-      <!-- TAB 5: PENGUMUMAN -->
+      <!-- TAB: DATA MURID -->
+      <section id="tab-siswa" class="tab-panel">
+        <div class="card">
+          <h3>Tambah / Perbarui Murid</h3>
+          <form id="studentForm" novalidate class="grid-form">
+            <div class="field">
+              <label>NISN *</label>
+              <input type="text" id="stNisn" required placeholder="Masukkan NISN" />
+            </div>
+            <div class="field">
+              <label>Nama Lengkap *</label>
+              <input type="text" id="stName" required placeholder="Nama lengkap murid" />
+            </div>
+            <div class="field">
+              <label>Kelas *</label>
+              <input type="text" id="stClass" list="classListOptions" required placeholder="Contoh: X-A" />
+              <datalist id="classListOptions"></datalist>
+            </div>
+            <div class="field">
+              <label>PIN Login *</label>
+              <input type="text" id="stPin" required value="123456" />
+            </div>
+            <div class="form-actions full">
+              <button type="submit" class="btn btn-primary">Simpan Murid</button>
+            </div>
+          </form>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h3>Daftar Murid (<span id="studentCount">0</span>)</h3>
+            <input type="search" id="studentSearch" class="search-input" placeholder="Cari NISN / nama / kelas..." />
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>NISN</th><th>Nama</th><th>Kelas</th><th>Status</th><th>Aksi</th></tr></thead>
+              <tbody id="studentTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB: AKUN LAYAR QR -->
+      <section id="tab-layar" class="tab-panel">
+        <div class="card">
+          <h3>Buat Akun Layar QR</h3>
+          <form id="kioskForm" novalidate class="grid-form">
+            <div class="field">
+              <label>Username Layar *</label>
+              <input type="text" id="ksUser" required placeholder="Contoh: layar1" />
+            </div>
+            <div class="field">
+              <label>Label Lokasi *</label>
+              <input type="text" id="ksLabel" required placeholder="Contoh: Layar Lobby Utama" />
+            </div>
+            <div class="field full">
+              <label>PIN Login Layar *</label>
+              <input type="text" id="ksPin" required value="123456" />
+            </div>
+            <div class="form-actions full">
+              <button type="submit" class="btn btn-primary">Simpan Akun Layar</button>
+            </div>
+          </form>
+        </div>
+        <div class="card">
+          <h3>Daftar Akun Layar QR</h3>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Username</th><th>Label</th><th>Status</th><th>Aksi</th></tr></thead>
+              <tbody id="kioskTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB: UPLOAD EXCEL -->
+      <section id="tab-excel" class="tab-panel">
+        <div class="card">
+          <div class="card-head">
+            <h3>Import File Excel (.xlsx / .xls / .csv)</h3>
+            <div class="btn-group">
+              <button id="dlStudentTplBtn" class="btn btn-outline btn-sm">Template Siswa</button>
+              <button id="dlTeacherTplBtn" class="btn btn-outline btn-sm">Template Guru</button>
+            </div>
+          </div>
+          <div class="form-row">
+            <div class="field">
+              <label>Jenis Data</label>
+              <select id="excelTarget">
+                <option value="students">Data Siswa</option>
+                <option value="teachers">Data Guru</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>Pilih File Excel</label>
+              <input type="file" id="excelFile" accept=".xlsx,.xls,.csv" />
+            </div>
+          </div>
+          <div id="excelPreviewWrap" class="hidden">
+            <div class="preview-bar">
+              <span id="excelCountText">0 baris siap diimport</span>
+              <button id="importExcelBtn" class="btn btn-primary">Import ke Supabase</button>
+            </div>
+            <div class="table-wrap">
+              <table id="excelPreviewTable"></table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB: PENGUMUMAN -->
       <section id="tab-pengumuman" class="tab-panel">
         <div class="card">
-          <h3>Buat Pengumuman</h3>
-          <form id="announcementForm" class="grid-form">
+          <h3>Buat Pengumuman Sekolah</h3>
+          <form id="announcementForm" novalidate class="grid-form">
             <div class="field">
               <label>Judul *</label>
               <input type="text" id="anTitle" required placeholder="Judul pengumuman" />
@@ -307,7 +442,6 @@
             </div>
           </form>
         </div>
-
         <div class="card">
           <h3>Riwayat Pengumuman</h3>
           <div id="announcementList" class="announcement-list"></div>

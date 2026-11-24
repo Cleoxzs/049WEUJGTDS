@@ -144,9 +144,11 @@ class _TeacherHomeScreenState extends State<TeacherHomeScreen> {
                           const SizedBox(width: 10),
                           Expanded(
                             child: Text(
-                              (service.hasTeacherAttendedToday || teacher.isMasuk)
-                                  ? 'Status Hari Ini: MASUK'
-                                  : 'Status Hari Ini: BELUM ABSEN',
+                              service.isHolidayToday
+                                  ? 'Status Hari Ini: LIBUR'
+                                  : ((service.hasTeacherAttendedToday || teacher.isMasuk)
+                                      ? 'Status Hari Ini: MASUK'
+                                      : 'Status Hari Ini: BELUM ABSEN'),
                               style: const TextStyle(
                                 color: Colors.white,
                                 fontWeight: FontWeight.w700,
@@ -765,13 +767,14 @@ class _TeacherHomeScreenState extends State<TeacherHomeScreen> {
       return;
     }
 
-    String chosenClassId = service.classes.first.id;
+    final selectedClassIds = <String>{service.classes.first.id};
     final titleCtrl = TextEditingController();
     final descCtrl = TextEditingController();
     DateTime releaseDate = DateTime.now();
     TimeOfDay releaseTime = TimeOfDay.now();
     DateTime dueDate = DateTime.now().add(const Duration(days: 1));
     TimeOfDay dueTime = const TimeOfDay(hour: 23, minute: 59);
+    bool allowLate = false;
     String? pickedFileName;
     String? pickedFilePath;
 
@@ -800,15 +803,28 @@ class _TeacherHomeScreenState extends State<TeacherHomeScreen> {
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  DropdownButtonFormField<String>(
-                    initialValue: chosenClassId,
-                    decoration: const InputDecoration(labelText: 'Kelas'),
-                    items: service.classes
-                        .map((c) => DropdownMenuItem(value: c.id, child: Text(c.name)))
-                        .toList(),
-                    onChanged: (v) {
-                      if (v != null) setModalState(() => chosenClassId = v);
-                    },
+                  const Text(
+                    'Pilih Kelas Target',
+                    style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+                  ),
+                  Wrap(
+                    spacing: 6,
+                    children: service.classes.map((c) {
+                      final isSel = selectedClassIds.contains(c.id);
+                      return FilterChip(
+                        label: Text(c.name),
+                        selected: isSel,
+                        onSelected: (v) {
+                          setModalState(() {
+                            if (v) {
+                              selectedClassIds.add(c.id);
+                            } else if (selectedClassIds.length > 1) {
+                              selectedClassIds.remove(c.id);
+                            }
+                          });
+                        },
+                      );
+                    }).toList(),
                   ),
                   const SizedBox(height: 10),
                   TextField(
@@ -820,6 +836,18 @@ class _TeacherHomeScreenState extends State<TeacherHomeScreen> {
                     controller: descCtrl,
                     maxLines: 3,
                     decoration: const InputDecoration(labelText: 'Instruksi / Deskripsi'),
+                  ),
+                  const SizedBox(height: 10),
+                  DropdownButtonFormField<bool>(
+                    initialValue: allowLate,
+                    decoration: const InputDecoration(labelText: 'Mode Pengumpulan'),
+                    items: const [
+                      DropdownMenuItem(value: false, child: Text('Kunci Otomatis')),
+                      DropdownMenuItem(value: true, child: Text('Terima Terlambat')),
+                    ],
+                    onChanged: (v) {
+                      if (v != null) setModalState(() => allowLate = v);
+                    },
                   ),
                   const SizedBox(height: 10),
                   OutlinedButton.icon(
@@ -941,13 +969,14 @@ class _TeacherHomeScreenState extends State<TeacherHomeScreen> {
                       localPath: pickedFilePath!,
                     );
                   }
-                  await service.createAssignment(
-                    classId: chosenClassId,
+                  await service.createAssignmentsForClasses(
+                    classIds: selectedClassIds.toList(),
                     title: titleCtrl.text,
                     description: descCtrl.text,
                     attachmentUrl: attachmentUrl,
                     releaseAt: combinedRelease,
                     dueAt: combinedDue,
+                    allowLate: allowLate,
                   );
                   if (ctx.mounted) Navigator.pop(ctx);
                 },

@@ -48,9 +48,9 @@ void main() {
       );
 
       expect(within7Days.isLockedAfter7Days, false);
-      expect(within7Days.canCorrectToHadir, true);
+      expect(within7Days.canCorrect, true);
       expect(over7Days.isLockedAfter7Days, true);
-      expect(over7Days.canCorrectToHadir, false);
+      expect(over7Days.canCorrect, false);
     });
   });
 }

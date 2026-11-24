@@ -364,7 +364,127 @@ th {
 }
 
 .hidden {
-  display: none;
+  display: none !important;
+}
+
+.auth-shell {
+  min-height: 100vh;
+  background: linear-gradient(160deg, var(--royal-deep), var(--royal));
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+
+.auth-card {
+  background: #fff;
+  border-radius: 22px;
+  padding: 28px;
+  width: 100%;
+  max-width: 420px;
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.2);
+}
+
+.auth-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 20px;
+}
+
+.auth-head .brand-icon {
+  background: var(--royal);
+  filter: none;
+}
+
+.auth-head h1 {
+  font-size: 19px;
+  font-weight: 800;
+}
+
+.auth-head p {
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+.stack {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.days-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 8px 0;
+}
+
+.chk {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.chk input {
+  width: auto;
+}
+
+.kiosk-shell {
+  min-height: 100vh;
+  background: linear-gradient(160deg, var(--royal-deep), var(--royal));
+  color: #fff;
+  display: flex;
+  flex-direction: column;
+  padding: 24px 32px;
+}
+
+.kiosk-topbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.kiosk-center {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.kiosk-qr-card {
+  background: #fff;
+  color: var(--ink);
+  padding: 32px;
+  border-radius: 28px;
+  text-align: center;
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.25);
+}
+
+.kiosk-hint {
+  margin-top: 16px;
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--muted);
+}
+
+input.invalid,
+select.invalid,
+textarea.invalid {
+  border-color: var(--crimson) !important;
+  background: #fef2f2 !important;
+}
+
+@keyframes shake {
+  0%, 100% { transform: translateX(0); }
+  20%, 60% { transform: translateX(-6px); }
+  40%, 80% { transform: translateX(6px); }
+}
+
+.shake {
+  animation: shake 0.35s ease;
 }
 
 @media (max-width: 900px) {

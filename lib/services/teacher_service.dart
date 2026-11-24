@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'package:archive/archive.dart';
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_dotenv/flutter_dotenv.dart';
@@ -17,6 +18,9 @@ class TeacherService extends ChangeNotifier {
   bool isConfigured = false;
   bool isLoading = false;
   String schoolName = 'SMA Negeri 1 Nusantara';
+  int yellowThreshold = 3;
+  int redThreshold = 6;
+  bool isHolidayToday = false;
   String? errorMessage;
 
   TeacherProfile? teacher;
@@ -224,6 +228,7 @@ class TeacherService extends ChangeNotifier {
 
   Future<void> _loadAllData(String teacherId) async {
     await Future.wait([
+      _loadSettingsAndHoliday(),
       _loadClasses(),
       _loadStudents(),
       _loadAssignments(teacherId),
@@ -234,6 +239,29 @@ class TeacherService extends ChangeNotifier {
       _loadTeacherAttendance(teacherId),
       _loadNotes(teacherId),
     ]);
+  }
+
+  Future<void> _loadSettingsAndHoliday() async {
+    try {
+      final sRow = await _client
+          .from('school_settings')
+          .select('yellow_threshold, red_threshold')
+          .eq('id', 1)
+          .maybeSingle();
+      if (sRow != null) {
+        yellowThreshold = (sRow['yellow_threshold'] as num?)?.toInt() ?? 3;
+        redThreshold = (sRow['red_threshold'] as num?)?.toInt() ?? 6;
+      }
+      final now = DateTime.now();
+      final today =
+          '${now.year.toString().padLeft(4, '0')}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')}';
+      final hRow = await _client
+          .from('holidays')
+          .select('id')
+          .eq('holiday_date', today)
+          .maybeSingle();
+      isHolidayToday = hRow != null;
+    } catch (_) {}
   }
 
   Future<void> _loadClasses() async {
@@ -260,7 +288,7 @@ class TeacherService extends ChangeNotifier {
   Future<void> _loadAssignments(String teacherId) async {
     final rows = await _client
         .from('assignments')
-        .select('id, class_id, subject, title, description, attachment_url, release_at, due_at, classes(name)')
+        .select('id, class_id, subject, title, description, attachment_url, release_at, due_at, allow_late, classes(name)')
         .eq('teacher_id', teacherId)
         .order('due_at', ascending: false);
     assignments = (rows as List)
@@ -363,26 +391,30 @@ class TeacherService extends ChangeNotifier {
     }
   }
 
-  Future<void> createAssignment({
-    required String classId,
+  Future<void> createAssignmentsForClasses({
+    required List<String> classIds,
     required String title,
     required String description,
     String? attachmentUrl,
     required DateTime releaseAt,
     required DateTime dueAt,
+    required bool allowLate,
   }) async {
     final t = teacher;
     if (t == null) return;
-    await _client.from('assignments').insert({
-      'class_id': classId,
-      'teacher_id': t.id,
-      'subject': t.subject,
-      'title': title.trim(),
-      'description': description.trim(),
-      'attachment_url': attachmentUrl,
-      'release_at': releaseAt.toUtc().toIso8601String(),
-      'due_at': dueAt.toUtc().toIso8601String(),
-    });
+    for (final cid in classIds) {
+      await _client.from('assignments').insert({
+        'class_id': cid,
+        'teacher_id': t.id,
+        'subject': t.subject,
+        'title': title.trim(),
+        'description': description.trim(),
+        'attachment_url': attachmentUrl,
+        'release_at': releaseAt.toUtc().toIso8601String(),
+        'due_at': dueAt.toUtc().toIso8601String(),
+        'allow_late': allowLate,
+      });
+    }
     await refreshAll();
   }
 
@@ -399,14 +431,9 @@ class TeacherService extends ChangeNotifier {
     await refreshAll();
   }
 
-  /// Download seluruh jawaban murid otomatis terbagi per kelas ke folder perangkat
+  /// Download seluruh jawaban murid menjadi 1 file ZIP berisi folder per kelas
   Future<String> exportSubmissionsPerClass() async {
     final baseDir = await getApplicationDocumentsDirectory();
-    final exportRoot = Directory('${baseDir.path}/Jawaban_Murid');
-    if (!await exportRoot.exists()) {
-      await exportRoot.create(recursive: true);
-    }
-
     final byClass = <String, List<SubmissionItem>>{};
     for (final s in submissions) {
       byClass.putIfAbsent(s.className, () => []).add(s);
@@ -416,13 +443,9 @@ class TeacherService extends ChangeNotifier {
       throw Exception('Belum ada jawaban murid untuk diunduh.');
     }
 
+    final archive = Archive();
     for (final entry in byClass.entries) {
       final safeClass = entry.key.replaceAll(RegExp(r'[^\w\-]+'), '_');
-      final classDir = Directory('${exportRoot.path}/$safeClass');
-      if (!await classDir.exists()) {
-        await classDir.create(recursive: true);
-      }
-
       final buf = StringBuffer();
       buf.writeln('NISN,Nama Murid,Tugas,Jawaban,Nilai,Feedback,Waktu Kumpul');
       for (final item in entry.value) {
@@ -432,12 +455,42 @@ class TeacherService extends ChangeNotifier {
           '"${item.studentNisn}","${item.studentName}","${item.assignmentTitle}","$ans","${item.score ?? ''}","$fb","${item.submittedAt.toIso8601String()}"',
         );
       }
-
-      final file = File('${classDir.path}/rekap_jawaban_$safeClass.csv');
-      await file.writeAsString(buf.toString());
+      final bytes = utf8.encode(buf.toString());
+      archive.addFile(ArchiveFile('$safeClass/rekap_jawaban_$safeClass.csv', bytes.length, bytes));
     }
 
-    return exportRoot.path;
+    final zipBytes = ZipEncoder().encode(archive);
+    final zipFile = File('${baseDir.path}/jawaban_murid_per_kelas.zip');
+    await zipFile.writeAsBytes(zipBytes);
+    return zipFile.path;
+  }
+
+  Future<String> exportAttendanceCsv({
+    required DateTime start,
+    required DateTime end,
+    String? classId,
+  }) async {
+    final baseDir = await getApplicationDocumentsDirectory();
+    final list = classId == null
+        ? students
+        : students.where((s) => s.classId == classId).toList();
+    final buf = StringBuffer();
+    buf.writeln('NISN,Nama Murid,Hadir,Sakit,Izin,Alpa');
+    for (final st in list) {
+      final logs = attendanceLogs.where((l) {
+        return l.studentId == st.id &&
+            !l.scannedAt.isBefore(start) &&
+            !l.scannedAt.isAfter(end);
+      }).toList();
+      final hadir = logs.where((l) => l.status == 'hadir').length;
+      final sakit = logs.where((l) => l.status == 'sakit').length;
+      final izin = logs.where((l) => l.status == 'izin').length;
+      final alpa = logs.where((l) => l.status == 'alpa').length;
+      buf.writeln('"${st.nisn}","${st.fullName}",$hadir,$sakit,$izin,$alpa');
+    }
+    final file = File('${baseDir.path}/rekap_absensi.csv');
+    await file.writeAsString(buf.toString());
+    return file.path;
   }
 
   /// Input nilai 1 kelas penuh + Release Nilai
@@ -462,9 +515,20 @@ class TeacherService extends ChangeNotifier {
     await refreshAll();
   }
 
-  /// Scan QR Absensi (kantor guru untuk t1|... atau murid untuk v1|...)
+  /// Scan QR Absensi (k1|... layar PC, t1|... guru, atau v1|... murid)
   Future<Map<String, dynamic>> verifyQrScan(String qrPayload) async {
     final trimmed = qrPayload.trim();
+    final t = teacher;
+    if (trimmed.startsWith('k1|')) {
+      if (t == null) return {'ok': false, 'message': 'Belum login.'};
+      final res = await _client.rpc('verify_kiosk_qr_scan', params: {
+        'p_payload': trimmed,
+        'p_actor_type': 'teacher',
+        'p_actor_id': t.id,
+      });
+      await refreshAll();
+      return Map<String, dynamic>.from(res as Map);
+    }
     if (trimmed.startsWith('t1|')) {
       final res = await _client.rpc(
         'verify_teacher_qr_attendance',
@@ -474,7 +538,6 @@ class TeacherService extends ChangeNotifier {
       return Map<String, dynamic>.from(res as Map);
     }
 
-    final t = teacher;
     final res = await _client.rpc(
       'verify_qr_attendance',
       params: {
@@ -487,22 +550,32 @@ class TeacherService extends ChangeNotifier {
     return Map<String, dynamic>.from(res as Map);
   }
 
-  /// Koreksi absensi khusus Wali Kelas (maks 7 hari terakhir)
-  Future<void> correctAttendanceToHadir(AttendanceLogItem record) async {
+  /// Koreksi absensi khusus Wali Kelas (maks 7 hari terakhir, alasan wajib diisi)
+  Future<void> correctAttendance({
+    required AttendanceLogItem record,
+    required String newStatus,
+    required String reason,
+  }) async {
     if (record.isLockedAfter7Days) {
       throw Exception('Absensi lebih dari 7 hari otomatis terkunci.');
     }
+    if (reason.trim().isEmpty) {
+      throw Exception('Alasan koreksi wajib diisi.');
+    }
     await _client.from('attendance_records').update({
-      'status': 'hadir',
-      'notes': 'Dikoreksi Wali Kelas dari ${record.status} ke hadir',
+      'status': newStatus,
+      'notes': reason.trim(),
     }).eq('id', record.id);
     await refreshAll();
   }
 
   Future<void> addNote({
     required DateTime date,
+    String? timeStr,
     required String title,
     required String content,
+    bool isExamAgenda = false,
+    String? classId,
   }) async {
     final t = teacher;
     if (t == null) return;
@@ -510,9 +583,28 @@ class TeacherService extends ChangeNotifier {
         '${date.year.toString().padLeft(4, '0')}-${date.month.toString().padLeft(2, '0')}-${date.day.toString().padLeft(2, '0')}';
     await _client.from('teacher_notes').insert({
       'teacher_id': t.id,
+      'class_id': classId,
       'note_date': dateStr,
+      'note_time': timeStr,
       'title': title.trim(),
       'content': content.trim(),
+      'is_exam_agenda': isExamAgenda,
+    });
+    await refreshAll();
+  }
+
+  Future<void> sendClassAnnouncement({
+    required String classId,
+    required String title,
+    required String body,
+  }) async {
+    final t = teacher;
+    if (t == null) return;
+    await _client.from('announcements').insert({
+      'title': title.trim(),
+      'body': body.trim(),
+      'author_teacher_id': t.id,
+      'target_class_id': classId,
     });
     await refreshAll();
   }

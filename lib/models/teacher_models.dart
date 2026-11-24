@@ -105,6 +105,7 @@ class TeacherAssignment {
   final String? attachmentUrl;
   final DateTime releaseAt;
   final DateTime dueAt;
+  final bool allowLate;
 
   const TeacherAssignment({
     required this.id,
@@ -116,12 +117,13 @@ class TeacherAssignment {
     this.attachmentUrl,
     required this.releaseAt,
     required this.dueAt,
+    this.allowLate = false,
   });
 
   bool get isReleasedToStudents => !DateTime.now().isBefore(releaseAt);
 
-  /// Auto-lock pengumpulan lewat batas waktu
-  bool get isLocked => DateTime.now().isAfter(dueAt);
+  /// Auto-lock pengumpulan lewat batas waktu jika allowLate == false
+  bool get isLocked => !allowLate && DateTime.now().isAfter(dueAt);
 
   factory TeacherAssignment.fromJson(Map<String, dynamic> json) {
     final cls = json['classes'] as Map<String, dynamic>?;
@@ -137,6 +139,7 @@ class TeacherAssignment {
           ? DateTime.parse(json['release_at'].toString()).toLocal()
           : DateTime.now(),
       dueAt: DateTime.parse(json['due_at'].toString()).toLocal(),
+      allowLate: (json['allow_late'] ?? false) as bool,
     );
   }
 }
@@ -312,8 +315,7 @@ class AttendanceLogItem {
   bool get isLockedAfter7Days =>
       DateTime.now().difference(scannedAt).inDays > 7;
 
-  bool get canCorrectToHadir =>
-      !isLockedAfter7Days && (status == 'sakit' || status == 'izin');
+  bool get canCorrect => !isLockedAfter7Days;
 
   factory AttendanceLogItem.fromJson(Map<String, dynamic> json) {
     final st = json['students'] as Map<String, dynamic>?;

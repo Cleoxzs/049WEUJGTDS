@@ -263,9 +263,19 @@ class _TeacherScheduleScreenState extends State<TeacherScheduleScreen> {
                     ),
 
                   const SizedBox(height: 18),
-                  const Text(
-                    'Jadwal Mengajar Guru',
-                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      const Text(
+                        'Jadwal Mengajar Guru',
+                        style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+                      ),
+                      TextButton.icon(
+                        onPressed: () => _openClassAnnouncementDialog(context, service),
+                        icon: const Icon(Icons.campaign_outlined, size: 18),
+                        label: const Text('Pengumuman Kelas'),
+                      ),
+                    ],
                   ),
                   const SizedBox(height: 10),
                   if (service.schedules.isEmpty)
@@ -364,44 +374,138 @@ class _TeacherScheduleScreenState extends State<TeacherScheduleScreen> {
   ) async {
     final titleCtrl = TextEditingController();
     final contentCtrl = TextEditingController();
+    TimeOfDay noteTime = TimeOfDay.now();
+    bool isExamAgenda = false;
+    String? chosenClassId = service.classes.isNotEmpty ? service.classes.first.id : null;
+
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setModalState) => AlertDialog(
+          title: Text(
+            'Catatan / Agenda • ${DateFormat('dd MMM yyyy').format(_selectedDate)}',
+          ),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TextField(
+                  controller: titleCtrl,
+                  decoration: const InputDecoration(labelText: 'Judul Catatan / Agenda'),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: contentCtrl,
+                  maxLines: 2,
+                  decoration: const InputDecoration(labelText: 'Isi Catatan'),
+                ),
+                const SizedBox(height: 10),
+                OutlinedButton.icon(
+                  onPressed: () async {
+                    final picked = await showTimePicker(context: ctx, initialTime: noteTime);
+                    if (picked != null) setModalState(() => noteTime = picked);
+                  },
+                  icon: const Icon(Icons.access_time, size: 17),
+                  label: Text('Jam: ${noteTime.format(ctx)}'),
+                ),
+                SwitchListTile(
+                  value: isExamAgenda,
+                  onChanged: (v) => setModalState(() => isExamAgenda = v),
+                  title: const Text('Agenda Ujian Kelas', style: TextStyle(fontSize: 13)),
+                  contentPadding: EdgeInsets.zero,
+                ),
+                if (isExamAgenda && service.classes.isNotEmpty)
+                  DropdownButtonFormField<String>(
+                    initialValue: chosenClassId,
+                    decoration: const InputDecoration(labelText: 'Untuk Kelas'),
+                    items: service.classes
+                        .map((c) => DropdownMenuItem(value: c.id, child: Text(c.name)))
+                        .toList(),
+                    onChanged: (v) => setModalState(() => chosenClassId = v),
+                  ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('Batal'),
+            ),
+            ElevatedButton(
+              onPressed: () async {
+                if (titleCtrl.text.trim().isEmpty) return;
+                final timeStr =
+                    '${noteTime.hour.toString().padLeft(2, '0')}:${noteTime.minute.toString().padLeft(2, '0')}';
+                await service.addNote(
+                  date: _selectedDate,
+                  timeStr: timeStr,
+                  title: titleCtrl.text,
+                  content: contentCtrl.text,
+                  isExamAgenda: isExamAgenda,
+                  classId: isExamAgenda ? chosenClassId : null,
+                );
+                if (ctx.mounted) Navigator.pop(ctx);
+              },
+              child: const Text('Simpan'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _openClassAnnouncementDialog(
+    BuildContext context,
+    TeacherService service,
+  ) async {
+    if (service.classes.isEmpty) return;
+    String chosenClassId = service.classes.first.id;
+    final titleCtrl = TextEditingController();
+    final bodyCtrl = TextEditingController();
 
     await showDialog<void>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: Text(
-          'Catatan • ${DateFormat('dd MMM yyyy').format(_selectedDate)}',
-        ),
+        title: const Text('Pengumuman Kelas'),
         content: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            TextField(
-              controller: titleCtrl,
-              decoration: const InputDecoration(labelText: 'Judul Catatan'),
+            DropdownButtonFormField<String>(
+              initialValue: chosenClassId,
+              decoration: const InputDecoration(labelText: 'Kelas'),
+              items: service.classes
+                  .map((c) => DropdownMenuItem(value: c.id, child: Text(c.name)))
+                  .toList(),
+              onChanged: (v) {
+                if (v != null) chosenClassId = v;
+              },
             ),
             const SizedBox(height: 10),
             TextField(
-              controller: contentCtrl,
+              controller: titleCtrl,
+              decoration: const InputDecoration(labelText: 'Judul'),
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              controller: bodyCtrl,
               maxLines: 3,
-              decoration: const InputDecoration(labelText: 'Isi Catatan'),
+              decoration: const InputDecoration(labelText: 'Isi Pengumuman'),
             ),
           ],
         ),
         actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('Batal'),
-          ),
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Batal')),
           ElevatedButton(
             onPressed: () async {
               if (titleCtrl.text.trim().isEmpty) return;
-              await service.addNote(
-                date: _selectedDate,
+              await service.sendClassAnnouncement(
+                classId: chosenClassId,
                 title: titleCtrl.text,
-                content: contentCtrl.text,
+                body: bodyCtrl.text,
               );
               if (ctx.mounted) Navigator.pop(ctx);
             },
-            child: const Text('Simpan'),
+            child: const Text('Kirim'),
           ),
         ],
       ),

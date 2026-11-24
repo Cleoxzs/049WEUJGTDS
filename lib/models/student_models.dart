@@ -50,8 +50,11 @@ class StudentAssignment {
   final String? attachmentUrl;
   final DateTime releaseAt;
   final DateTime dueAt;
+  final bool allowLate;
   final String teacherName;
   final String? myAnswer;
+  final String? myAttachmentUrl;
+  final bool myIsLate;
   final double? myScore;
   final String? myFeedback;
 
@@ -63,14 +66,20 @@ class StudentAssignment {
     this.attachmentUrl,
     required this.releaseAt,
     required this.dueAt,
+    required this.allowLate,
     required this.teacherName,
     this.myAnswer,
+    this.myAttachmentUrl,
+    this.myIsLate = false,
     this.myScore,
     this.myFeedback,
   });
 
-  bool get isSubmitted => myAnswer != null && myAnswer!.isNotEmpty;
-  bool get isLocked => DateTime.now().isAfter(dueAt);
+  bool get isSubmitted =>
+      (myAnswer != null && myAnswer!.isNotEmpty) ||
+      (myAttachmentUrl != null && myAttachmentUrl!.isNotEmpty);
+  bool get isPastDeadline => DateTime.now().isAfter(dueAt);
+  bool get isLocked => (isPastDeadline && !allowLate) || myScore != null;
 }
 
 class StudentGrade {

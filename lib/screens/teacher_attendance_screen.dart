@@ -26,7 +26,7 @@ class _TeacherAttendanceScreenState extends State<TeacherAttendanceScreen> {
   final _scannerFocusNode = FocusNode();
 
   DateTimeRange _dateRange = DateTimeRange(
-    start: DateTime.now().subtract(const Duration(days: 30)),
+    start: DateTime.now().subtract(const Duration(days: 7)),
     end: DateTime.now(),
   );
   String? _rekapClassId;
@@ -130,14 +130,15 @@ class _TeacherAttendanceScreenState extends State<TeacherAttendanceScreen> {
                         selected: _tab == 0,
                         onTap: () => setState(() => _tab = 0),
                       ),
-                      _TabBtn(
-                        label: 'Koreksi Wali',
-                        selected: _tab == 1,
-                        onTap: () => setState(() {
-                          _tab = 1;
-                          _scannerActive = false;
-                        }),
-                      ),
+                      if (service.teacher!.isWaliKelas)
+                        _TabBtn(
+                          label: 'Koreksi Wali',
+                          selected: _tab == 1,
+                          onTap: () => setState(() {
+                            _tab = 1;
+                            _scannerActive = false;
+                          }),
+                        ),
                       _TabBtn(
                         label: 'Rekap',
                         selected: _tab == 2,
@@ -277,32 +278,15 @@ class _TeacherAttendanceScreenState extends State<TeacherAttendanceScreen> {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               const Text(
-                'Input / Test Scanner 1D & 2D',
+                'Scan QR Layar PC (Absensi Guru)',
                 style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14),
               ),
               const SizedBox(height: 8),
-              TextField(
-                controller: _manualPayloadCtrl,
-                focusNode: _scannerFocusNode,
-                textInputAction: TextInputAction.done,
-                onSubmitted: _processQrPayload,
-                decoration: InputDecoration(
-                  hintText: 'Scan barcode / tempel payload (t1|... atau v1|...)',
-                  prefixIcon: const Icon(Icons.qr_code_scanner),
-                  suffixIcon: IconButton(
-                    onPressed: _processingScan
-                        ? null
-                        : () => _processQrPayload(_manualPayloadCtrl.text),
-                    icon: const Icon(Icons.send),
-                  ),
-                ),
-              ),
-              const SizedBox(height: 10),
               if (_scannerActive) ...[
                 ClipRRect(
                   borderRadius: BorderRadius.circular(16),
                   child: SizedBox(
-                    height: 220,
+                    height: 240,
                     width: double.infinity,
                     child: MobileScanner(
                       onDetect: (capture) {
@@ -316,20 +300,29 @@ class _TeacherAttendanceScreenState extends State<TeacherAttendanceScreen> {
                 ),
                 const SizedBox(height: 10),
               ],
-              OutlinedButton.icon(
+              ElevatedButton.icon(
                 onPressed: _processingScan
                     ? null
                     : () => setState(() => _scannerActive = !_scannerActive),
-                icon: Icon(_scannerActive ? Icons.stop : Icons.camera_alt_outlined),
+                icon: Icon(_scannerActive ? Icons.stop : Icons.qr_code_scanner),
                 label: Text(
-                  _scannerActive ? 'Tutup Kamera HP' : 'Opsional: Gunakan Kamera HP',
+                  _scannerActive ? 'Tutup Kamera' : 'Buka Kamera Scan Layar QR',
                 ),
-                style: OutlinedButton.styleFrom(
-                  foregroundColor: AppTheme.royalBlue,
-                  side: const BorderSide(color: AppTheme.royalBlue),
-                  padding: const EdgeInsets.symmetric(vertical: 12),
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(14),
+              ),
+              const SizedBox(height: 10),
+              TextField(
+                controller: _manualPayloadCtrl,
+                focusNode: _scannerFocusNode,
+                textInputAction: TextInputAction.done,
+                onSubmitted: _processQrPayload,
+                decoration: InputDecoration(
+                  hintText: 'Atau tempel payload QR (k1|... / t1|... / v1|...)',
+                  prefixIcon: const Icon(Icons.qr_code),
+                  suffixIcon: IconButton(
+                    onPressed: _processingScan
+                        ? null
+                        : () => _processQrPayload(_manualPayloadCtrl.text),
+                    icon: const Icon(Icons.send),
                   ),
                 ),
               ),
@@ -433,7 +426,6 @@ class _TeacherAttendanceScreenState extends State<TeacherAttendanceScreen> {
         else
           ...homeroomLogs.map((log) {
             final locked = log.isLockedAfter7Days;
-            final canCorrect = log.canCorrectToHadir;
             return Container(
               margin: const EdgeInsets.only(bottom: 10),
               padding: const EdgeInsets.all(14),
@@ -462,6 +454,14 @@ class _TeacherAttendanceScreenState extends State<TeacherAttendanceScreen> {
                             color: AppTheme.muted,
                           ),
                         ),
+                        if (log.notes != null && log.notes!.isNotEmpty)
+                          Text(
+                            'Alasan: ${log.notes}',
+                            style: const TextStyle(
+                              fontSize: 11.5,
+                              color: AppTheme.royalBlue,
+                            ),
+                          ),
                       ],
                     ),
                   ),
@@ -470,46 +470,16 @@ class _TeacherAttendanceScreenState extends State<TeacherAttendanceScreen> {
                       avatar: Icon(Icons.lock, size: 15, color: AppTheme.muted),
                       label: Text('Terkunci (>7h)', style: TextStyle(fontSize: 11)),
                     )
-                  else if (canCorrect)
+                  else
                     ElevatedButton(
-                      onPressed: () async {
-                        await service.correctAttendanceToHadir(log);
-                        if (mounted) {
-                          ScaffoldMessenger.of(context).showSnackBar(
-                            SnackBar(
-                              content: Text(
-                                '${log.studentName} diubah menjadi HADIR.',
-                              ),
-                            ),
-                          );
-                        }
-                      },
+                      onPressed: () => _openCorrectionDialog(context, service, log),
                       style: ElevatedButton.styleFrom(
                         padding: const EdgeInsets.symmetric(
                           horizontal: 12,
                           vertical: 8,
                         ),
                       ),
-                      child: const Text('Ubah Hadir', style: TextStyle(fontSize: 12)),
-                    )
-                  else
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 10,
-                        vertical: 5,
-                      ),
-                      decoration: BoxDecoration(
-                        color: const Color(0xFFECFDF5),
-                        borderRadius: BorderRadius.circular(10),
-                      ),
-                      child: Text(
-                        log.status.toUpperCase(),
-                        style: const TextStyle(
-                          fontSize: 11,
-                          fontWeight: FontWeight.w700,
-                          color: AppTheme.emerald,
-                        ),
-                      ),
+                      child: const Text('Koreksi', style: TextStyle(fontSize: 12)),
                     ),
                 ],
               ),
@@ -578,14 +548,34 @@ class _TeacherAttendanceScreenState extends State<TeacherAttendanceScreen> {
           ),
         ),
         const SizedBox(height: 12),
-        // Legenda warna
-        const Row(
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
-            _LegendDot(color: AppTheme.emerald, label: 'Aman (<3)'),
-            SizedBox(width: 12),
-            _LegendDot(color: AppTheme.amber, label: 'Sering (3-5)'),
-            SizedBox(width: 12),
-            _LegendDot(color: AppTheme.crimson, label: 'Kelewatan (≥6)'),
+            Row(
+              children: [
+                _LegendDot(color: AppTheme.emerald, label: 'Aman (<${service.yellowThreshold})'),
+                const SizedBox(width: 8),
+                _LegendDot(color: AppTheme.amber, label: 'Sering (${service.yellowThreshold}+)'),
+                const SizedBox(width: 8),
+                _LegendDot(color: AppTheme.crimson, label: 'Merah (≥${service.redThreshold})'),
+              ],
+            ),
+            TextButton.icon(
+              onPressed: () async {
+                final path = await service.exportAttendanceCsv(
+                  start: start,
+                  end: end,
+                  classId: effectiveClassId,
+                );
+                if (mounted) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(content: Text('CSV diekspor ke: $path')),
+                  );
+                }
+              },
+              icon: const Icon(Icons.download, size: 17),
+              label: const Text('Ekspor CSV', style: TextStyle(fontSize: 12)),
+            ),
           ],
         ),
         const SizedBox(height: 12),
@@ -604,10 +594,10 @@ class _TeacherAttendanceScreenState extends State<TeacherAttendanceScreen> {
 
           Color indicatorColor = AppTheme.emerald;
           String indicatorLabel = 'Aman';
-          if (absenceTotal >= 6) {
+          if (absenceTotal >= service.redThreshold) {
             indicatorColor = AppTheme.crimson;
             indicatorLabel = 'Kelewatan';
-          } else if (absenceTotal >= 3) {
+          } else if (absenceTotal >= service.yellowThreshold) {
             indicatorColor = AppTheme.amber;
             indicatorLabel = 'Perhatian';
           }
@@ -681,6 +671,69 @@ class _TeacherAttendanceScreenState extends State<TeacherAttendanceScreen> {
           );
         }),
       ],
+    );
+  }
+
+  Future<void> _openCorrectionDialog(
+    BuildContext context,
+    TeacherService service,
+    AttendanceLogItem log,
+  ) async {
+    String selectedStatus = log.status;
+    final reasonCtrl = TextEditingController();
+
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setModalState) => AlertDialog(
+          title: Text('Koreksi • ${log.studentName}'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              DropdownButtonFormField<String>(
+                initialValue: selectedStatus,
+                decoration: const InputDecoration(labelText: 'Status Baru'),
+                items: const [
+                  DropdownMenuItem(value: 'hadir', child: Text('Hadir')),
+                  DropdownMenuItem(value: 'sakit', child: Text('Sakit')),
+                  DropdownMenuItem(value: 'izin', child: Text('Izin')),
+                ],
+                onChanged: (v) {
+                  if (v != null) setModalState(() => selectedStatus = v);
+                },
+              ),
+              const SizedBox(height: 10),
+              TextField(
+                controller: reasonCtrl,
+                maxLines: 2,
+                decoration: const InputDecoration(
+                  labelText: 'Alasan Koreksi (Wajib) *',
+                ),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Batal')),
+            ElevatedButton(
+              onPressed: () async {
+                if (reasonCtrl.text.trim().isEmpty) {
+                  ScaffoldMessenger.of(ctx).showSnackBar(
+                    const SnackBar(content: Text('Alasan wajib diisi.')),
+                  );
+                  return;
+                }
+                await service.correctAttendance(
+                  record: log,
+                  newStatus: selectedStatus,
+                  reason: reasonCtrl.text,
+                );
+                if (ctx.mounted) Navigator.pop(ctx);
+              },
+              child: const Text('Simpan'),
+            ),
+          ],
+        ),
+      ),
     );
   }
 }

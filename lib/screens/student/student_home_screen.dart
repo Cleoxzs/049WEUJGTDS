@@ -78,6 +78,26 @@ class StudentHomeScreen extends StatelessWidget {
                                   fontSize: 11.5,
                                 ),
                               ),
+                            const SizedBox(height: 5),
+                            Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                              decoration: BoxDecoration(
+                                color: service.isHolidayToday
+                                    ? AppTheme.amber
+                                    : (service.hasAttendedToday ? AppTheme.emerald : AppTheme.tileBlue),
+                                borderRadius: BorderRadius.circular(8),
+                              ),
+                              child: Text(
+                                service.isHolidayToday
+                                    ? 'Libur'
+                                    : (service.hasAttendedToday ? 'Hadir Hari Ini' : 'Belum Absen'),
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                            ),
                           ],
                         ),
                       ),
