@@ -21,7 +21,7 @@ class _TeacherShellState extends State<TeacherShell> {
   Widget build(BuildContext context) {
     final pages = [
       TeacherHomeScreen(service: widget.service),
-      TeacherAttendanceScreen(service: widget.service),
+      TeacherAttendanceScreen(service: widget.service, isActive: _index == 1),
       TeacherScheduleScreen(service: widget.service),
     ];
 

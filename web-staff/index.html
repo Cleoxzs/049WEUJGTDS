@@ -41,19 +41,77 @@
     </div>
   </div>
 
-  <!-- 2. KIOSK LAYAR QR VIEW -->
+  <!-- 2. KIOSK LAYAR QR & SCANNER HC-P10 VIEW -->
   <div id="kioskView" class="kiosk-shell hidden">
     <div class="kiosk-topbar">
       <div>
-        <h1 id="kioskLabel">Layar Absensi QR</h1>
-        <p>Scan QR ini menggunakan aplikasi Murid atau Guru di HP</p>
+        <h1 id="kioskLabel">Layar Absensi &amp; Scanner HC-P10</h1>
+        <p>Scan QR HP Murid/Guru ke Cashcow HC-P10, atau scan QR Layar dari HP</p>
       </div>
-      <button id="kioskLogoutBtn" class="btn btn-outline">Keluar</button>
+      <div class="btn-group">
+        <div class="mode-switch" role="group" aria-label="Mode Tampilan Kiosk">
+          <button type="button" class="mode-btn active" data-kiosk-mode="both">Keduanya</button>
+          <button type="button" class="mode-btn" data-kiosk-mode="scanner">Scanner HC-P10</button>
+          <button type="button" class="mode-btn" data-kiosk-mode="qr">Layar QR</button>
+        </div>
+        <button type="button" id="kioskMuteBtn" class="btn btn-outline btn-sm">Suara: Aktif</button>
+        <button type="button" id="kioskLogoutBtn" class="btn btn-outline btn-sm">Keluar</button>
+      </div>
     </div>
+
     <div class="kiosk-center">
-      <div class="kiosk-qr-card">
-        <div id="kioskQrBox"></div>
-        <p class="kiosk-hint">QR berganti otomatis setiap 5 detik</p>
+      <div class="kiosk-grid" id="kioskGrid">
+        <!-- Station Scanner Cashcow HC-P10 -->
+        <div class="kiosk-scanner-card" id="kioskScannerCard">
+          <div class="card-head">
+            <div>
+              <h2>Scanner Absensi Cashcow HC-P10</h2>
+              <p class="subtitle">Mode Auto-Sense Hands-Free • USB-HID &amp; USB-COM</p>
+            </div>
+            <div class="scanner-status-bar">
+              <span id="kioskHidBadge" class="scanner-pill pill-ready"><span class="status-dot"></span> USB-HID Siap</span>
+              <select id="kioskBaud" class="baud-select" aria-label="Baud Rate Serial HC-P10">
+                <option value="9600" selected>9600 bps</option>
+                <option value="115200">115200 bps</option>
+              </select>
+              <button type="button" id="kioskSerialBtn" class="btn btn-outline btn-sm">Hubungkan USB-COM</button>
+            </div>
+          </div>
+
+          <form id="kioskScanForm" class="scan-input-form" autocomplete="off">
+            <label for="kioskScanInput" class="sr-label">Input Barcode / QR HC-P10 (otomatis terisi saat scan)</label>
+            <div class="scan-input-row">
+              <input
+                type="text"
+                id="kioskScanInput"
+                autocomplete="off"
+                spellcheck="false"
+                placeholder="Arahkan QR HP atau kartu siswa/guru ke jendela HC-P10..."
+              />
+              <button type="submit" class="btn btn-primary">Verifikasi</button>
+            </div>
+          </form>
+
+          <div id="kioskScanResult" class="scan-result-box is-idle">
+            <strong>Menunggu Scan...</strong>
+            <p>Scanner HC-P10 aktif otomatis. Dekatkan layar HP (QR dinamis) atau kartu NISN/NIP.</p>
+          </div>
+
+          <div class="scan-history-wrap">
+            <h3>Riwayat Scan Sesi Ini</h3>
+            <ul id="kioskScanHistory" class="scan-history-list">
+              <li class="history-empty">Belum ada scan pada sesi ini.</li>
+            </ul>
+          </div>
+        </div>
+
+        <!-- Layar QR Dinamis (untuk di-scan kamera HP Murid/Guru) -->
+        <div class="kiosk-qr-card" id="kioskQrCard">
+          <h2>QR Layar Sekolah</h2>
+          <p class="subtitle" style="margin-bottom:16px">Untuk di-scan dari kamera aplikasi HP</p>
+          <div id="kioskQrBox"></div>
+          <p class="kiosk-hint">QR berganti otomatis setiap 3 detik</p>
+        </div>
       </div>
     </div>
   </div>
@@ -76,6 +134,7 @@
         <button class="nav-btn" data-tab="kelas">Kelas &amp; Jadwal</button>
         <button class="nav-btn" data-tab="siswa">Data Murid</button>
         <button class="nav-btn" data-tab="layar">Akun Layar QR</button>
+        <button class="nav-btn" data-tab="scanner">Scanner HC-P10</button>
         <button class="nav-btn" data-tab="excel">Upload Excel</button>
         <button class="nav-btn" data-tab="pengumuman">Pengumuman</button>
       </nav>
@@ -345,7 +404,7 @@
           </div>
           <div class="table-wrap">
             <table>
-              <thead><tr><th>NISN</th><th>Nama</th><th>Kelas</th><th>Status</th><th>Aksi</th></tr></thead>
+              <thead><tr><th>NISN</th><th>Nama</th><th>Kelas</th><th>Akun</th><th>Absensi Hari Ini</th><th>Aksi</th></tr></thead>
               <tbody id="studentTableBody"></tbody>
             </table>
           </div>
@@ -382,6 +441,102 @@
               <tbody id="kioskTableBody"></tbody>
             </table>
           </div>
+        </div>
+      </section>
+
+      <!-- TAB: SCANNER CASHCOW HC-P10 -->
+      <section id="tab-scanner" class="tab-panel">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h3>Stasiun Scanner Cashcow HC-P10 (Live)</h3>
+              <p class="subtitle">Mendukung QR Siswa/Guru 3 detik dan Barcode Kartu Fisik (NISN/NIP).</p>
+            </div>
+            <div class="scanner-status-bar">
+              <span id="adminHidBadge" class="scanner-pill pill-ready"><span class="status-dot"></span> USB-HID Siap</span>
+              <select id="adminBaud" class="baud-select" aria-label="Baud Rate Serial Admin">
+                <option value="9600" selected>9600 bps</option>
+                <option value="115200">115200 bps</option>
+              </select>
+              <button type="button" id="adminSerialBtn" class="btn btn-outline btn-sm">Hubungkan USB-COM</button>
+              <button type="button" id="adminMuteBtn" class="btn btn-outline btn-sm">Suara: Aktif</button>
+            </div>
+          </div>
+
+          <form id="adminScanForm" class="scan-input-form" autocomplete="off">
+            <label for="adminScanInput">Input Langsung Scanner HC-P10</label>
+            <div class="scan-input-row">
+              <input
+                type="text"
+                id="adminScanInput"
+                autocomplete="off"
+                spellcheck="false"
+                placeholder="Klik kolom ini (atau langsung scan), akhiri Enter — HC-P10 mengetik otomatis"
+              />
+              <button type="submit" class="btn btn-primary">Verifikasi</button>
+            </div>
+          </form>
+
+          <div id="adminScanResult" class="scan-result-box is-idle">
+            <strong>Siap Menerima Scan HC-P10</strong>
+            <p>Di Windows mode USB-HID terbaca sebagai <em>HID Keyboard Device</em> (bukan port COM) dan langsung aktif — pastikan browser ini sedang fokus lalu arahkan QR HP ke scanner tanpa perlu klik Hubungkan USB-COM.</p>
+          </div>
+
+          <div class="table-wrap" style="margin-top:16px">
+            <table>
+              <thead><tr><th>Waktu</th><th>Peran</th><th>Nama</th><th>Identitas / Kelas</th><th>Status</th><th>Sumber</th></tr></thead>
+              <tbody id="adminScanHistory">
+                <tr><td colspan="6" class="subtitle">Belum ada scan pada sesi ini.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h3>Daftar Kehadiran Murid Hari Ini (<span id="scannerListRatio">0/0</span>)</h3>
+              <p class="subtitle">Mengikuti seluruh list siswa: <strong>Hijau</strong> sudah hadir, <strong>Merah</strong> belum absen / tidak hadir.</p>
+            </div>
+            <div class="att-summary-row">
+              <span class="att-stat-chip">Total: <strong id="attStatTotal">0</strong></span>
+              <span class="att-stat-chip is-present">Hadir: <strong id="attStatPresent">0</strong></span>
+              <span class="att-stat-chip is-absent">Absen / Belum: <strong id="attStatAbsent">0</strong></span>
+            </div>
+          </div>
+
+          <div class="att-filter-bar">
+            <div class="btn-group" role="group" aria-label="Filter Status Kehadiran">
+              <button type="button" class="filter-pill active" data-att-filter="all">Semua</button>
+              <button type="button" class="filter-pill" data-att-filter="present">Hadir</button>
+              <button type="button" class="filter-pill" data-att-filter="absent">Absen / Belum</button>
+            </div>
+            <div class="btn-group">
+              <select id="scannerClassFilter" class="baud-select" aria-label="Filter Kelas">
+                <option value="">Semua Kelas</option>
+              </select>
+              <input type="search" id="scannerStudentSearch" class="search-input" placeholder="Cari NISN / nama murid..." />
+            </div>
+          </div>
+
+          <div class="table-wrap" style="max-height:460px;overflow-y:auto">
+            <table>
+              <thead><tr><th>NISN</th><th>Nama Murid</th><th>Kelas</th><th>Jam Scan</th><th>Kehadiran</th></tr></thead>
+              <tbody id="scannerStudentListBody">
+                <tr><td colspan="5" class="subtitle">Memuat daftar murid...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3>Panduan Integrasi Cashcow HC-P10</h3>
+          <ul class="guide-list">
+            <li><strong>Mode USB-HID (Rekomendasi, Plug &amp; Play):</strong> Colokkan HC-P10 ke port USB komputer/tablet atau HP Android (via adapter USB-OTG). Scanner otomatis terbaca sebagai keyboard tanpa driver tambahan.</li>
+            <li><strong>Pengaturan Scanner:</strong> Gunakan mode <em>Auto-Sensing / Continuous</em> agar sensor langsung membaca layar HP, dan pastikan akhiran <em>Suffix CR / Enter</em> aktif (bawaan pabrik HC-P10).</li>
+            <li><strong>Mode USB-COM (Virtual Serial):</strong> Jika HC-P10 di-set ke USB-COM di Chrome atau Edge, klik tombol <strong>Hubungkan USB-COM</strong> di atas dan pilih port COM scanner (umumnya 9600 bps atau 115200 bps).</li>
+            <li><strong>Kode yang Didukung:</strong> QR Dinamis Murid (<code>v1|...</code>), QR Dinamis Guru (<code>t1|...</code>), serta Barcode 1D/2D Kartu Pelajar/Pegawai (<code>NISN</code>, <code>NIP</code>, <code>student|&lt;nisn&gt;</code>, <code>teacher|&lt;nip&gt;</code>).</li>
+          </ul>
         </div>
       </section>
 

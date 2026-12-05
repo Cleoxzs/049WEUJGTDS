@@ -1,16 +1,26 @@
 import 'dart:async';
+import 'dart:math';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:intl/intl.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 import '../models/teacher_models.dart';
+import '../services/device_attendance_bridge.dart';
+import '../services/hardware_scanner_helper.dart';
+import '../services/server_clock_sync.dart';
 import '../services/teacher_service.dart';
 import '../theme/app_theme.dart';
 
 class TeacherAttendanceScreen extends StatefulWidget {
   final TeacherService service;
+  final bool isActive;
 
-  const TeacherAttendanceScreen({super.key, required this.service});
+  const TeacherAttendanceScreen({
+    super.key,
+    required this.service,
+    this.isActive = true,
+  });
 
   @override
   State<TeacherAttendanceScreen> createState() =>
@@ -24,6 +34,7 @@ class _TeacherAttendanceScreenState extends State<TeacherAttendanceScreen> {
   Map<String, dynamic>? _lastScanResult;
   final _manualPayloadCtrl = TextEditingController();
   final _scannerFocusNode = FocusNode();
+  final _scannerBuffer = HardwareScannerBuffer();
 
   DateTimeRange _dateRange = DateTimeRange(
     start: DateTime.now().subtract(const Duration(days: 7)),
@@ -33,22 +44,105 @@ class _TeacherAttendanceScreenState extends State<TeacherAttendanceScreen> {
 
   Timer? _qrTimer;
   int _lastBucket = 0;
+  String _lastDayKey = '';
+  bool _wasAttendedToday = false;
+  bool _brightnessBoosted = false;
+  int _pollTicks = 0;
+  int _nextPollTick = 2;
+  final _rng = Random();
+  final List<String> _scanQueue = [];
+
+  void _syncBrightness({bool forceOff = false}) {
+    final shouldMax =
+        !forceOff &&
+        widget.isActive &&
+        _tab == 0 &&
+        !widget.service.hasTeacherAttendedToday;
+    if (_brightnessBoosted == shouldMax) return;
+    _brightnessBoosted = shouldMax;
+    unawaited(DeviceAttendanceBridge.setMaxBrightness(shouldMax));
+  }
 
   @override
   void initState() {
     super.initState();
-    _lastBucket = DateTime.now().toUtc().millisecondsSinceEpoch ~/ 5000;
+    _wasAttendedToday = widget.service.hasTeacherAttendedToday;
+    unawaited(DeviceAttendanceBridge.enableAntiScreenshot());
+    _syncBrightness();
+    widget.service.addListener(_onServiceUpdate);
+    widget.service.startTeacherAttendanceWatcher();
+    HardwareKeyboard.instance.addHandler(_handleHardwareKey);
+    _syncClock();
+    unawaited(
+      ServerClockSync.ensureSynced(force: true).then((_) {
+        if (mounted) _syncClock(updateState: true);
+      }),
+    );
     _qrTimer = Timer.periodic(const Duration(milliseconds: 500), (_) {
       if (!mounted) return;
-      final b = DateTime.now().toUtc().millisecondsSinceEpoch ~/ 5000;
-      if (b != _lastBucket) {
-        setState(() => _lastBucket = b);
+      _pollTicks++;
+      if (!widget.service.hasTeacherAttendedToday && _pollTicks >= _nextPollTick) {
+        _pollTicks = 0;
+        _nextPollTick = 2 + _rng.nextInt(2);
+        unawaited(widget.service.refreshTeacherAttendanceQuick());
       }
+      _syncClock(updateState: true);
     });
   }
 
   @override
+  void didUpdateWidget(covariant TeacherAttendanceScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.isActive != widget.isActive) {
+      _syncBrightness();
+    }
+  }
+
+  void _onServiceUpdate() {
+    if (!mounted) return;
+    final nowAttended = widget.service.hasTeacherAttendedToday;
+    final t = widget.service.teacher;
+    if (!_wasAttendedToday && nowAttended && t != null) {
+      unawaited(DeviceAttendanceBridge.announceAttendance(t.fullName));
+    }
+    _wasAttendedToday = nowAttended;
+    _syncBrightness();
+    setState(() {});
+  }
+
+  void _syncClock({bool updateState = false}) {
+    final localNow = DateTime.now();
+    final dayKey = '${localNow.year}-${localNow.month}-${localNow.day}';
+    final b = ServerClockSync.nowUtc().millisecondsSinceEpoch ~/ 3000;
+    if (!updateState) {
+      _lastBucket = b;
+      _lastDayKey = dayKey;
+    } else if (b != _lastBucket || dayKey != _lastDayKey) {
+      setState(() {
+        _lastBucket = b;
+        _lastDayKey = dayKey;
+      });
+    }
+  }
+
+  bool _handleHardwareKey(KeyEvent event) {
+    if (!mounted || _tab != 0 || _scannerFocusNode.hasFocus) {
+      return false;
+    }
+    final scanned = _scannerBuffer.handleKeyEvent(event);
+    if (scanned != null) {
+      unawaited(_processQrPayload(scanned));
+      return true;
+    }
+    return false;
+  }
+
+  @override
   void dispose() {
+    _syncBrightness(forceOff: true);
+    widget.service.removeListener(_onServiceUpdate);
+    widget.service.stopTeacherAttendanceWatcher();
+    HardwareKeyboard.instance.removeHandler(_handleHardwareKey);
     _qrTimer?.cancel();
     _manualPayloadCtrl.dispose();
     _scannerFocusNode.dispose();
@@ -56,15 +150,29 @@ class _TeacherAttendanceScreenState extends State<TeacherAttendanceScreen> {
   }
 
   Future<void> _processQrPayload(String raw) async {
-    final trimmed = raw.trim();
-    if (_processingScan || trimmed.isEmpty) return;
+    final trimmed = HardwareScannerHelper.normalizePayload(raw);
+    if (trimmed.isEmpty) return;
+    if (_scannerBuffer.isDuplicateWithinCooldown(trimmed)) {
+      _manualPayloadCtrl.clear();
+      return;
+    }
+    if (_processingScan) {
+      if (!_scanQueue.contains(trimmed) && _scanQueue.length < 50) {
+        _scanQueue.add(trimmed);
+      }
+      _manualPayloadCtrl.clear();
+      return;
+    }
+    _scannerBuffer.markConsumed(trimmed);
+    _manualPayloadCtrl.clear();
+
     setState(() {
       _processingScan = true;
       _scannerActive = false;
     });
     try {
       final t = widget.service.teacher;
-      // Jika barcode/QR yang di-scan adalah NIP guru, generate & verifikasi QR guru ke Kantor Guru
+      // Jika barcode/QR yang di-scan adalah NIP guru pemilik perangkat, verifikasi QR guru ke Kantor Guru
       final payloadToVerify = (t != null && (trimmed == t.nip || trimmed == 'teacher|${t.id}'))
           ? widget.service.generateTeacherQrPayload()
           : trimmed;
@@ -72,7 +180,6 @@ class _TeacherAttendanceScreenState extends State<TeacherAttendanceScreen> {
       if (mounted) {
         setState(() {
           _lastScanResult = res;
-          _manualPayloadCtrl.clear();
         });
       }
     } catch (e) {
@@ -86,6 +193,10 @@ class _TeacherAttendanceScreenState extends State<TeacherAttendanceScreen> {
       if (mounted) {
         setState(() => _processingScan = false);
         _scannerFocusNode.requestFocus();
+        if (_scanQueue.isNotEmpty) {
+          final next = _scanQueue.removeAt(0);
+          unawaited(_processQrPayload(next));
+        }
       }
     }
   }
@@ -128,24 +239,33 @@ class _TeacherAttendanceScreenState extends State<TeacherAttendanceScreen> {
                       _TabBtn(
                         label: 'Scan QR',
                         selected: _tab == 0,
-                        onTap: () => setState(() => _tab = 0),
+                        onTap: () {
+                          setState(() => _tab = 0);
+                          _syncBrightness();
+                        },
                       ),
                       if (service.teacher!.isWaliKelas)
                         _TabBtn(
                           label: 'Koreksi Wali',
                           selected: _tab == 1,
-                          onTap: () => setState(() {
-                            _tab = 1;
-                            _scannerActive = false;
-                          }),
+                          onTap: () {
+                            setState(() {
+                              _tab = 1;
+                              _scannerActive = false;
+                            });
+                            _syncBrightness();
+                          },
                         ),
                       _TabBtn(
                         label: 'Rekap',
                         selected: _tab == 2,
-                        onTap: () => setState(() {
-                          _tab = 2;
-                          _scannerActive = false;
-                        }),
+                        onTap: () {
+                          setState(() {
+                            _tab = 2;
+                            _scannerActive = false;
+                          });
+                          _syncBrightness();
+                        },
                       ),
                     ],
                   ),
@@ -178,46 +298,58 @@ class _TeacherAttendanceScreenState extends State<TeacherAttendanceScreen> {
     final teacher = service.teacher!;
     final attendedToday = service.hasTeacherAttendedToday;
     final todayRec = service.todayTeacherAttendance;
+    final qrSize = (MediaQuery.sizeOf(context).width - 68).clamp(260.0, 340.0);
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         if (attendedToday)
           Container(
-            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 32),
+            padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 36),
             decoration: BoxDecoration(
-              color: AppTheme.surface,
+              color: Colors.white,
               borderRadius: BorderRadius.circular(22),
               border: Border.all(color: AppTheme.border),
             ),
             child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
               children: [
                 Image.asset(
                   'icon-app/Student-Gif Icon/approved.gif',
-                  width: 110,
-                  height: 110,
+                  width: 150,
+                  height: 150,
                 ),
-                const SizedBox(height: 14),
-                const Text(
-                  'Kamu sudah absen masuk hari ini',
+                const SizedBox(height: 16),
+                Text(
+                  DeviceAttendanceBridge.buildLockedStatusText(teacher.fullName),
                   textAlign: TextAlign.center,
-                  style: TextStyle(
-                    fontSize: 17,
+                  style: const TextStyle(
+                    fontSize: 18,
                     fontWeight: FontWeight.w800,
                     color: AppTheme.ink,
                   ),
                 ),
                 if (todayRec != null) ...[
-                  const SizedBox(height: 6),
+                  const SizedBox(height: 8),
                   Text(
                     'Tercatat pukul ${DateFormat('HH:mm:ss').format(todayRec.scannedAt)}',
                     style: const TextStyle(
-                      fontSize: 13,
-                      fontWeight: FontWeight.w600,
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w700,
                       color: AppTheme.emerald,
                     ),
                   ),
                 ],
+                const SizedBox(height: 12),
+                const Text(
+                  'QR absensi terkunci dan dapat dibuka kembali besok.',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    color: AppTheme.muted,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
               ],
             ),
           )
@@ -225,7 +357,7 @@ class _TeacherAttendanceScreenState extends State<TeacherAttendanceScreen> {
           Container(
             padding: const EdgeInsets.all(20),
             decoration: BoxDecoration(
-              color: AppTheme.surface,
+              color: Colors.white,
               borderRadius: BorderRadius.circular(22),
               border: Border.all(color: AppTheme.border),
             ),
@@ -233,29 +365,47 @@ class _TeacherAttendanceScreenState extends State<TeacherAttendanceScreen> {
               children: [
                 Text(
                   teacher.fullName,
+                  textAlign: TextAlign.center,
                   style: const TextStyle(
-                    fontWeight: FontWeight.w700,
-                    fontSize: 15.5,
+                    fontWeight: FontWeight.w800,
+                    fontSize: 17,
+                    color: AppTheme.ink,
                   ),
                 ),
+                const SizedBox(height: 2),
                 Text(
                   'NIP/NIY ${teacher.nip}',
-                  style: const TextStyle(fontSize: 12.5, color: AppTheme.muted),
+                  style: const TextStyle(fontSize: 13, color: AppTheme.muted),
                 ),
                 const SizedBox(height: 18),
                 Container(
-                  color: Colors.white,
-                  padding: const EdgeInsets.all(8),
+                  padding: const EdgeInsets.all(6),
+                  decoration: BoxDecoration(
+                    color: Colors.white,
+                    borderRadius: BorderRadius.circular(18),
+                    border: Border.all(color: AppTheme.border),
+                  ),
                   child: QrImageView(
                     data: service.generateTeacherQrPayload(),
                     version: QrVersions.auto,
-                    size: 215,
-                    gapless: false,
+                    size: qrSize,
+                    padding: const EdgeInsets.all(10),
+                    backgroundColor: Colors.white,
+                    errorCorrectionLevel: QrErrorCorrectLevel.L,
+                    gapless: true,
+                    eyeStyle: const QrEyeStyle(
+                      eyeShape: QrEyeShape.square,
+                      color: Colors.black,
+                    ),
+                    dataModuleStyle: const QrDataModuleStyle(
+                      dataModuleShape: QrDataModuleShape.square,
+                      color: Colors.black,
+                    ),
                   ),
                 ),
                 const SizedBox(height: 14),
                 const Text(
-                  'Scan barcode ini ke scanner di Kantor Guru',
+                  'Arahkan QR ini ke scanner absensi',
                   textAlign: TextAlign.center,
                   style: TextStyle(
                     fontSize: 13,
@@ -277,9 +427,30 @@ class _TeacherAttendanceScreenState extends State<TeacherAttendanceScreen> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              const Text(
-                'Scan QR Layar PC (Absensi Guru)',
-                style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14),
+              Row(
+                children: [
+                  const Expanded(
+                    child: Text(
+                      'Scan Absensi (HC-P10 / Kamera)',
+                      style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14),
+                    ),
+                  ),
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFFECFDF5),
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: const Text(
+                      'HC-P10 USB-HID Siap',
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w700,
+                        color: AppTheme.emerald,
+                      ),
+                    ),
+                  ),
+                ],
               ),
               const SizedBox(height: 8),
               if (_scannerActive) ...[
@@ -306,7 +477,7 @@ class _TeacherAttendanceScreenState extends State<TeacherAttendanceScreen> {
                     : () => setState(() => _scannerActive = !_scannerActive),
                 icon: Icon(_scannerActive ? Icons.stop : Icons.qr_code_scanner),
                 label: Text(
-                  _scannerActive ? 'Tutup Kamera' : 'Buka Kamera Scan Layar QR',
+                  _scannerActive ? 'Tutup Kamera' : 'Buka Kamera Scan QR',
                 ),
               ),
               const SizedBox(height: 10),
@@ -316,7 +487,7 @@ class _TeacherAttendanceScreenState extends State<TeacherAttendanceScreen> {
                 textInputAction: TextInputAction.done,
                 onSubmitted: _processQrPayload,
                 decoration: InputDecoration(
-                  hintText: 'Atau tempel payload QR (k1|... / t1|... / v1|...)',
+                  hintText: 'Siap scan HC-P10 (v1|... / t1|... / k1|... / NISN / NIP)',
                   prefixIcon: const Icon(Icons.qr_code),
                   suffixIcon: IconButton(
                     onPressed: _processingScan
@@ -362,7 +533,7 @@ class _TeacherAttendanceScreenState extends State<TeacherAttendanceScreen> {
                     children: [
                       Text(
                         _lastScanResult!['ok'] == true
-                            ? 'Absensi Tercatat: ${_lastScanResult!['student_name'] ?? _lastScanResult!['nisn']}'
+                            ? 'Absensi Tercatat: ${_lastScanResult!['student_name'] ?? _lastScanResult!['teacher_name'] ?? _lastScanResult!['nisn'] ?? _lastScanResult!['nip'] ?? 'Berhasil'}'
                             : 'Scan Ditolak',
                         style: const TextStyle(
                           fontWeight: FontWeight.w700,
@@ -371,9 +542,7 @@ class _TeacherAttendanceScreenState extends State<TeacherAttendanceScreen> {
                       ),
                       const SizedBox(height: 2),
                       Text(
-                        _lastScanResult!['ok'] == true
-                            ? 'NISN ${_lastScanResult!['nisn']} • Status: ${_lastScanResult!['status']}'
-                            : (_lastScanResult!['message'] ?? 'QR tidak valid').toString(),
+                        _buildScanResultSubtitle(_lastScanResult!),
                         style: const TextStyle(fontSize: 12.5),
                       ),
                     ],
@@ -385,6 +554,22 @@ class _TeacherAttendanceScreenState extends State<TeacherAttendanceScreen> {
         ],
       ],
     );
+  }
+
+  String _buildScanResultSubtitle(Map<String, dynamic> res) {
+    if (res['ok'] != true) {
+      return (res['message'] ?? 'QR/Barcode tidak valid').toString();
+    }
+    final parts = <String>[];
+    if (res['nisn'] != null) parts.add('NISN ${res['nisn']}');
+    if (res['nip'] != null) parts.add('NIP ${res['nip']}');
+    if (res['class_name'] != null) parts.add('${res['class_name']}');
+    if (res['subject'] != null) parts.add('${res['subject']}');
+    if (res['status'] != null) parts.add('Status: ${res['status']}');
+    if (parts.isEmpty) {
+      return (res['message'] ?? 'Absensi berhasil tercatat.').toString();
+    }
+    return parts.join(' • ');
   }
 
   Widget _buildWaliKelasTab(TeacherService service) {

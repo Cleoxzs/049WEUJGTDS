@@ -10,6 +10,9 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../models/teacher_models.dart';
+import 'hardware_scanner_helper.dart';
+import 'resilient_http_overrides.dart';
+import 'server_clock_sync.dart';
 
 class TeacherService extends ChangeNotifier {
   static const _sessionTeacherIdKey = 'portal_guru_teacher_id';
@@ -34,13 +37,14 @@ class TeacherService extends ChangeNotifier {
   List<TeacherAttendanceRecord> teacherAttendanceLogs = [];
   List<TeacherNote> notes = [];
 
-  bool get hasTeacherAttendedToday {
-    final now = DateTime.now();
+  bool hasTeacherAttendedOn(DateTime date) {
     return teacherAttendanceLogs.any((r) =>
-        r.scannedAt.year == now.year &&
-        r.scannedAt.month == now.month &&
-        r.scannedAt.day == now.day);
+        r.scannedAt.year == date.year &&
+        r.scannedAt.month == date.month &&
+        r.scannedAt.day == date.day);
   }
+
+  bool get hasTeacherAttendedToday => hasTeacherAttendedOn(DateTime.now());
 
   TeacherAttendanceRecord? get todayTeacherAttendance {
     final now = DateTime.now();
@@ -54,12 +58,12 @@ class TeacherService extends ChangeNotifier {
     return null;
   }
 
-  /// Menghasilkan payload QR dinamis guru (5 detik) untuk di-scan di Kantor Guru
-  /// Format: t1|<teacher_id>|<nip>|<bucket_5s>|<hmac_sha256_hex>
+  /// Menghasilkan payload QR dinamis guru (3 detik) untuk di-scan di Kantor Guru.
+  /// Format: `t1|<teacher_id>|<nip>|<bucket_3s>|<hmac_sha256_hex>`
   String generateTeacherQrPayload({DateTime? now}) {
     final t = teacher!;
-    final utcNow = (now ?? DateTime.now()).toUtc();
-    final bucket = utcNow.millisecondsSinceEpoch ~/ 5000;
+    final utcNow = ServerClockSync.nowUtc(now);
+    final bucket = utcNow.millisecondsSinceEpoch ~/ 3000;
     final msg = '${t.id}|${t.nip}|$bucket';
     final sig = Hmac(sha256, utf8.encode(t.qrSecret))
         .convert(utf8.encode(msg))
@@ -68,7 +72,39 @@ class TeacherService extends ChangeNotifier {
   }
 
   Timer? _autoRefreshTimer;
+  RealtimeChannel? _teacherAttendanceChannel;
   SupabaseClient get _client => Supabase.instance.client;
+
+  void startTeacherAttendanceWatcher() {
+    final t = teacher;
+    if (!isConfigured || t == null || _teacherAttendanceChannel != null) return;
+    try {
+      _teacherAttendanceChannel = _client
+          .channel('teacher_att_${t.id}')
+          .onPostgresChanges(
+            event: PostgresChangeEvent.insert,
+            schema: 'public',
+            table: 'teacher_attendance_records',
+            filter: PostgresChangeFilter(
+              type: PostgresChangeFilterType.eq,
+              column: 'teacher_id',
+              value: t.id,
+            ),
+            callback: (_) => unawaited(refreshTeacherAttendanceQuick()),
+          )
+          .subscribe();
+    } catch (_) {}
+  }
+
+  void stopTeacherAttendanceWatcher() {
+    final ch = _teacherAttendanceChannel;
+    _teacherAttendanceChannel = null;
+    if (ch != null) {
+      try {
+        unawaited(_client.removeChannel(ch));
+      } catch (_) {}
+    }
+  }
 
   static const _defaultSupabaseUrl = String.fromEnvironment(
     'SUPABASE_URL',
@@ -108,10 +144,12 @@ class TeacherService extends ChangeNotifier {
 
     if (isConfigured) {
       try {
+        ServerClockSync.configure(url: url, anonKey: anonKey);
         await Supabase.initialize(
           url: url,
           publishableKey: anonKey,
         ).timeout(const Duration(seconds: 4));
+        unawaited(ServerClockSync.ensureSynced(force: true));
         await restoreSession().timeout(const Duration(seconds: 4));
       } catch (e) {
         errorMessage = 'Gagal inisialisasi Supabase: $e';
@@ -157,9 +195,12 @@ class TeacherService extends ChangeNotifier {
     notifyListeners();
 
     try {
-      final res = await _client.rpc(
-        'verify_teacher_login',
-        params: {'p_nip': nip.trim(), 'p_pin': pin.trim()},
+      unawaited(ServerClockSync.ensureSynced());
+      final res = await ResilientHttpOverrides.runWithRetry(
+        () => _client.rpc(
+          'verify_teacher_login',
+          params: {'p_nip': nip.trim(), 'p_pin': pin.trim()},
+        ),
       );
 
       final map = Map<String, dynamic>.from(res as Map);
@@ -176,35 +217,95 @@ class TeacherService extends ChangeNotifier {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setString(_sessionTeacherIdKey, teacher!.id);
 
-      await _loadAllData(teacher!.id);
+      await ResilientHttpOverrides.runWithRetry(
+        () => _loadAllData(teacher!.id),
+        maxAttempts: 2,
+      );
       _startAutoRefresh();
 
       isLoading = false;
       notifyListeners();
       return true;
     } catch (e) {
-      errorMessage = 'Gagal login ke Supabase: $e';
+      errorMessage = ResilientHttpOverrides.isTransientNetworkError(e)
+          ? 'Koneksi ke server Supabase terganggu ($e). Pastikan internet/Wi-Fi aktif lalu coba lagi.'
+          : 'Gagal login ke Supabase: $e';
       isLoading = false;
       notifyListeners();
       return false;
     }
   }
 
+  bool _checkingTeacherAttendance = false;
+
   Future<void> refreshAll() async {
     final t = teacher;
     if (!isConfigured || t == null) return;
     try {
+      unawaited(ServerClockSync.ensureSynced());
       await _loadTeacherAndData(t.id);
       notifyListeners();
     } catch (_) {}
   }
 
+  String _todayWibStartUtcIso() {
+    final wibNow = DateTime.now().toUtc().add(const Duration(hours: 7));
+    final wibMidnightAsUtc = DateTime.utc(wibNow.year, wibNow.month, wibNow.day);
+    return wibMidnightAsUtc.subtract(const Duration(hours: 7)).toIso8601String();
+  }
+
+  /// Polling ringan khusus QR guru (hanya 1 baris hari ini).
+  Future<void> refreshTeacherAttendanceQuick() async {
+    final t = teacher;
+    if (!isConfigured || t == null || _checkingTeacherAttendance) return;
+    _checkingTeacherAttendance = true;
+    try {
+      final rows = await _client
+          .from('teacher_attendance_records')
+          .select('id, status, scanned_at')
+          .eq('teacher_id', t.id)
+          .gte('scanned_at', _todayWibStartUtcIso())
+          .order('scanned_at', ascending: false)
+          .limit(1);
+
+      final list = rows as List;
+      if (list.isNotEmpty) {
+        final rec = TeacherAttendanceRecord.fromJson(
+          Map<String, dynamic>.from(list.first as Map),
+        );
+        if (!teacherAttendanceLogs.any((a) => a.id == rec.id)) {
+          teacherAttendanceLogs = [rec, ...teacherAttendanceLogs];
+          notifyListeners();
+        }
+      }
+    } catch (_) {
+    } finally {
+      _checkingTeacherAttendance = false;
+    }
+  }
+
   Future<void> _loadTeacherAndData(String teacherId) async {
-    final tRow = await _client
-        .from('teachers')
-        .select('id, nip, full_name, subject, phone, photo_url, qr_secret, today_status')
-        .eq('id', teacherId)
-        .maybeSingle();
+    Map<String, dynamic>? tRow;
+    try {
+      final row = await _client
+          .from('teachers')
+          .select('id, nip, full_name, subject, phone, photo_url, qr_secret, today_status')
+          .eq('id', teacherId)
+          .maybeSingle();
+      if (row != null) tRow = Map<String, dynamic>.from(row);
+    } on PostgrestException {
+      final row = await _client
+          .from('teachers')
+          .select('id, nip, full_name, subject, phone, photo_url, today_status')
+          .eq('id', teacherId)
+          .maybeSingle();
+      if (row != null) {
+        tRow = Map<String, dynamic>.from(row);
+        if ((teacher?.qrSecret ?? '').isNotEmpty) {
+          tRow['qr_secret'] = teacher!.qrSecret;
+        }
+      }
+    }
 
     if (tRow == null) {
       await logout();
@@ -226,18 +327,24 @@ class TeacherService extends ChangeNotifier {
     await _loadAllData(teacherId);
   }
 
+  Future<void> _safe(Future<void> Function() task) async {
+    try {
+      await task();
+    } catch (_) {}
+  }
+
   Future<void> _loadAllData(String teacherId) async {
     await Future.wait([
-      _loadSettingsAndHoliday(),
-      _loadClasses(),
-      _loadStudents(),
-      _loadAssignments(teacherId),
-      _loadSubmissions(),
-      _loadSchedules(teacherId),
-      _loadGrades(teacherId),
-      _loadAttendance(),
-      _loadTeacherAttendance(teacherId),
-      _loadNotes(teacherId),
+      _safe(_loadSettingsAndHoliday),
+      _safe(_loadClasses),
+      _safe(_loadStudents),
+      _safe(() => _loadAssignments(teacherId)),
+      _safe(_loadSubmissions),
+      _safe(() => _loadSchedules(teacherId)),
+      _safe(() => _loadGrades(teacherId)),
+      _safe(_loadAttendance),
+      _safe(() => _loadTeacherAttendance(teacherId)),
+      _safe(() => _loadNotes(teacherId)),
     ]);
   }
 
@@ -274,23 +381,49 @@ class TeacherService extends ChangeNotifier {
         .toList();
   }
 
+  Future<List<Map<String, dynamic>>> _fetchPaged(
+    dynamic Function(int from, int to) fetchPage, {
+    int pageSize = 1000,
+    int maxRows = 20000,
+  }) async {
+    final result = <Map<String, dynamic>>[];
+    for (var from = 0; from < maxRows; from += pageSize) {
+      final rows = await fetchPage(from, from + pageSize - 1) as List;
+      for (final item in rows) {
+        result.add(Map<String, dynamic>.from(item as Map));
+      }
+      if (rows.length < pageSize) break;
+    }
+    return result;
+  }
+
   Future<void> _loadStudents() async {
-    final rows = await _client
-        .from('students')
-        .select('id, nisn, full_name, class_id, photo_url, classes(name)')
-        .eq('is_active', true)
-        .order('full_name', ascending: true);
-    students = (rows as List)
-        .map((e) => ClassStudent.fromJson(Map<String, dynamic>.from(e as Map)))
-        .toList();
+    final rows = await _fetchPaged(
+      (from, to) => _client
+          .from('students')
+          .select('id, nisn, full_name, class_id, photo_url, classes(name)')
+          .eq('is_active', true)
+          .order('full_name', ascending: true)
+          .range(from, to),
+    );
+    students = rows.map(ClassStudent.fromJson).toList();
   }
 
   Future<void> _loadAssignments(String teacherId) async {
-    final rows = await _client
-        .from('assignments')
-        .select('id, class_id, subject, title, description, attachment_url, release_at, due_at, allow_late, classes(name)')
-        .eq('teacher_id', teacherId)
-        .order('due_at', ascending: false);
+    dynamic rows;
+    try {
+      rows = await _client
+          .from('assignments')
+          .select('id, class_id, subject, title, description, attachment_url, release_at, due_at, allow_late, classes(name)')
+          .eq('teacher_id', teacherId)
+          .order('due_at', ascending: false);
+    } on PostgrestException {
+      rows = await _client
+          .from('assignments')
+          .select('id, class_id, subject, title, description, due_at, classes(name)')
+          .eq('teacher_id', teacherId)
+          .order('due_at', ascending: false);
+    }
     assignments = (rows as List)
         .map((e) => TeacherAssignment.fromJson(Map<String, dynamic>.from(e as Map)))
         .toList();
@@ -333,14 +466,19 @@ class TeacherService extends ChangeNotifier {
   }
 
   Future<void> _loadAttendance() async {
-    final rows = await _client
-        .from('attendance_records')
-        .select('id, student_id, status, notes, scanned_at, students(full_name, nisn, class_id)')
-        .order('scanned_at', ascending: false)
-        .limit(500);
-    attendanceLogs = (rows as List)
-        .map((e) => AttendanceLogItem.fromJson(Map<String, dynamic>.from(e as Map)))
-        .toList();
+    final cutoff = DateTime.now()
+        .toUtc()
+        .subtract(const Duration(days: 60))
+        .toIso8601String();
+    final rows = await _fetchPaged(
+      (from, to) => _client
+          .from('attendance_records')
+          .select('id, student_id, status, notes, scanned_at, students(full_name, nisn, class_id)')
+          .gte('scanned_at', cutoff)
+          .order('scanned_at', ascending: false)
+          .range(from, to),
+    );
+    attendanceLogs = rows.map(AttendanceLogItem.fromJson).toList();
   }
 
   Future<void> _loadTeacherAttendance(String teacherId) async {
@@ -502,22 +640,35 @@ class TeacherService extends ChangeNotifier {
     final t = teacher;
     if (t == null) return;
 
-    for (final entry in scoresByStudentId.entries) {
-      await _client.from('grades').insert({
-        'student_id': entry.key,
-        'teacher_id': t.id,
-        'subject': t.subject,
-        'title': assessmentTitle.trim(),
-        'score': entry.value,
-        'is_released': release,
-      });
-    }
+    if (scoresByStudentId.isEmpty) return;
+    final payloads = scoresByStudentId.entries
+        .map(
+          (entry) => {
+            'student_id': entry.key,
+            'teacher_id': t.id,
+            'subject': t.subject,
+            'title': assessmentTitle.trim(),
+            'score': entry.value,
+            'is_released': release,
+          },
+        )
+        .toList();
+    await _client.from('grades').insert(payloads);
     await refreshAll();
   }
 
-  /// Scan QR Absensi (k1|... layar PC, t1|... guru, atau v1|... murid)
-  Future<Map<String, dynamic>> verifyQrScan(String qrPayload) async {
-    final trimmed = qrPayload.trim();
+  /// Scan QR/Barcode Absensi via kamera atau scanner USB-HID Cashcow HC-P10:
+  /// Mendukung `k1|...` (layar PC), `t1|...` (QR guru), `v1|...` (QR murid),
+  /// serta barcode 1D/2D kartu NISN/NIP fisik (`verify_scanner_attendance`).
+  Future<Map<String, dynamic>> verifyQrScan(
+    String qrPayload, {
+    String scannerSource = 'hc_p10_flutter',
+  }) async {
+    final trimmed = HardwareScannerHelper.normalizePayload(qrPayload);
+    if (trimmed.isEmpty) {
+      return {'ok': false, 'message': 'Kode QR atau barcode kosong.'};
+    }
+
     final t = teacher;
     if (trimmed.startsWith('k1|')) {
       if (t == null) return {'ok': false, 'message': 'Belum login.'};
@@ -529,25 +680,51 @@ class TeacherService extends ChangeNotifier {
       await refreshAll();
       return Map<String, dynamic>.from(res as Map);
     }
-    if (trimmed.startsWith('t1|')) {
-      final res = await _client.rpc(
-        'verify_teacher_qr_attendance',
-        params: {'p_payload': trimmed},
-      );
-      await refreshAll();
-      return Map<String, dynamic>.from(res as Map);
-    }
 
-    final res = await _client.rpc(
-      'verify_qr_attendance',
-      params: {
-        'p_payload': trimmed,
-        'p_teacher_id': t?.id,
-        'p_status': 'hadir',
-      },
-    );
-    await refreshAll();
-    return Map<String, dynamic>.from(res as Map);
+    try {
+      final res = await _client.rpc(
+        'verify_scanner_attendance',
+        params: {
+          'p_payload': trimmed,
+          'p_scanned_by_teacher_id': t?.id,
+          'p_scanner_source': scannerSource,
+        },
+      );
+      final mapped = Map<String, dynamic>.from(res as Map);
+      unawaited(refreshTeacherAttendanceQuick());
+      unawaited(_safe(_loadAttendance));
+      return mapped;
+    } on PostgrestException catch (e) {
+      // Fallback jika RPC verify_scanner_attendance belum dijalankan di Supabase
+      if (e.code == 'PGRST202' || e.message.contains('verify_scanner_attendance')) {
+        if (trimmed.startsWith('t1|')) {
+          final res = await _client.rpc(
+            'verify_teacher_qr_attendance',
+            params: {'p_payload': trimmed},
+          );
+          final mapped = Map<String, dynamic>.from(res as Map);
+          unawaited(refreshTeacherAttendanceQuick());
+          return mapped;
+        }
+        final res = await _client.rpc(
+          'verify_qr_attendance',
+          params: {
+            'p_payload': trimmed,
+            'p_teacher_id': t?.id,
+            'p_status': 'hadir',
+          },
+        );
+        final mapped = Map<String, dynamic>.from(res as Map);
+        if (mapped['ok'] == false &&
+            (mapped['message']?.toString().contains('5 detik') ?? false)) {
+          mapped['message'] =
+              'Server Supabase masih memakai fungsi 5 detik lama. Jalankan supabase/schema.sql di SQL Editor Supabase.';
+        }
+        unawaited(_safe(_loadAttendance));
+        return mapped;
+      }
+      rethrow;
+    }
   }
 
   /// Koreksi absensi khusus Wali Kelas (maks 7 hari terakhir, alasan wajib diisi)
@@ -616,7 +793,7 @@ class TeacherService extends ChangeNotifier {
 
   void _startAutoRefresh() {
     _autoRefreshTimer?.cancel();
-    _autoRefreshTimer = Timer.periodic(const Duration(seconds: 10), (_) {
+    _autoRefreshTimer = Timer.periodic(const Duration(seconds: 45), (_) {
       if (teacher != null) {
         refreshAll();
       }
@@ -626,6 +803,7 @@ class TeacherService extends ChangeNotifier {
   Future<void> logout() async {
     _autoRefreshTimer?.cancel();
     _autoRefreshTimer = null;
+    stopTeacherAttendanceWatcher();
     teacher = null;
     classes = [];
     students = [];
@@ -634,6 +812,7 @@ class TeacherService extends ChangeNotifier {
     schedules = [];
     grades = [];
     attendanceLogs = [];
+    teacherAttendanceLogs = [];
     notes = [];
 
     final prefs = await SharedPreferences.getInstance();
@@ -644,6 +823,7 @@ class TeacherService extends ChangeNotifier {
   @override
   void dispose() {
     _autoRefreshTimer?.cancel();
+    stopTeacherAttendanceWatcher();
     super.dispose();
   }
 }

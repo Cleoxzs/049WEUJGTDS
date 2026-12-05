@@ -137,8 +137,8 @@ class StudentHomeScreen extends StatelessWidget {
                           gifPath: 'icon-app/Student-Gif Icon/approved.gif',
                           title: 'QR Absensi',
                           subtitle: service.hasAttendedToday
-                              ? 'Sudah hadir hari ini'
-                              : 'Scan ke scanner',
+                              ? 'Sudah terabsensi hari ini'
+                              : 'Tunjukkan QR absensi',
                           onTap: () => _open(
                             context,
                             StudentQrPage(service: service),

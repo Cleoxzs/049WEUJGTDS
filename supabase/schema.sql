@@ -11,7 +11,7 @@ CREATE TABLE IF NOT EXISTS public.school_settings (
   school_name TEXT NOT NULL DEFAULT 'SMA Negeri 1 Nusantara',
   attendance_open_time TIME NOT NULL DEFAULT '00:00',
   attendance_close_time TIME NOT NULL DEFAULT '23:59',
-  active_days SMALLINT[] NOT NULL DEFAULT ARRAY[1,2,3,4,5]::SMALLINT[],
+  active_days SMALLINT[] NOT NULL DEFAULT ARRAY[1,2,3,4,5,6,7]::SMALLINT[],
   yellow_threshold INTEGER NOT NULL DEFAULT 3,
   red_threshold INTEGER NOT NULL DEFAULT 6,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
@@ -93,6 +93,8 @@ CREATE TABLE IF NOT EXISTS public.students (
   is_active BOOLEAN NOT NULL DEFAULT true,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+ALTER TABLE public.students ADD COLUMN IF NOT EXISTS qr_secret TEXT NOT NULL DEFAULT encode(gen_random_bytes(32), 'hex');
+ALTER TABLE public.students ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT true;
 
 -- 9. Tabel Riwayat Absensi Siswa
 CREATE TABLE IF NOT EXISTS public.attendance_records (
@@ -207,6 +209,18 @@ ALTER TABLE public.teacher_notes ADD COLUMN IF NOT EXISTS student_id UUID REFERE
 ALTER TABLE public.teacher_notes ADD COLUMN IF NOT EXISTS class_id UUID REFERENCES public.classes(id) ON DELETE CASCADE;
 ALTER TABLE public.teacher_notes ADD COLUMN IF NOT EXISTS note_time TIME;
 ALTER TABLE public.teacher_notes ADD COLUMN IF NOT EXISTS is_exam_agenda BOOLEAN NOT NULL DEFAULT false;
+
+-- Index skala ribuan siswa & scan serentak (O(log N) lookup harian & dashboard)
+CREATE INDEX IF NOT EXISTS idx_students_class_active ON public.students (class_id, is_active);
+CREATE INDEX IF NOT EXISTS idx_students_active_name ON public.students (is_active, full_name);
+CREATE INDEX IF NOT EXISTS idx_teachers_active ON public.teachers (is_active);
+CREATE INDEX IF NOT EXISTS idx_attendance_student_scanned ON public.attendance_records (student_id, scanned_at DESC);
+CREATE INDEX IF NOT EXISTS idx_attendance_scanned_desc ON public.attendance_records (scanned_at DESC);
+CREATE INDEX IF NOT EXISTS idx_teacher_att_teacher_scanned ON public.teacher_attendance_records (teacher_id, scanned_at DESC);
+CREATE INDEX IF NOT EXISTS idx_teacher_att_scanned_desc ON public.teacher_attendance_records (scanned_at DESC);
+CREATE INDEX IF NOT EXISTS idx_assignments_class_release ON public.assignments (class_id, release_at, due_at);
+CREATE INDEX IF NOT EXISTS idx_schedules_class_day ON public.schedules (class_id, day_of_week, start_time);
+CREATE INDEX IF NOT EXISTS idx_grades_student_released ON public.grades (student_id, is_released, graded_at DESC);
 
 -- ============================================================================
 -- RPCs: ADMIN & LAYAR QR
@@ -393,6 +407,7 @@ $$;
 -- RPC: SCAN QR LAYAR PC OLEH HP MURID / GURU
 -- Format QR Layar PC: k1|<kiosk_id>|<bucket_5s>|<hmac_sha256_hex>
 -- ============================================================================
+DROP FUNCTION IF EXISTS public.verify_kiosk_qr_scan(TEXT, TEXT, UUID);
 CREATE OR REPLACE FUNCTION public.verify_kiosk_qr_scan(
   p_payload TEXT,
   p_actor_type TEXT, -- 'student' | 'teacher'
@@ -415,12 +430,16 @@ DECLARE
   v_local_now TIMESTAMPTZ;
   v_local_date DATE;
   v_local_time TIME;
+  v_day_start TIMESTAMPTZ;
+  v_day_end TIMESTAMPTZ;
   v_dow SMALLINT;
   v_record_id UUID;
 BEGIN
   v_local_now := clock_timestamp() AT TIME ZONE 'Asia/Jakarta';
   v_local_date := v_local_now::DATE;
   v_local_time := v_local_now::TIME;
+  v_day_start := (v_local_date::TIMESTAMP AT TIME ZONE 'Asia/Jakarta');
+  v_day_end := ((v_local_date + 1)::TIMESTAMP AT TIME ZONE 'Asia/Jakarta');
   v_dow := EXTRACT(ISODOW FROM v_local_now)::SMALLINT;
 
   -- 1. Cek hari libur
@@ -439,19 +458,27 @@ BEGIN
     END IF;
   END IF;
 
-  -- 3. Validasi format & waktu 5 detik (toleransi +-1 bucket)
-  v_parts := string_to_array(trim(p_payload), '|');
-  IF array_length(v_parts, 1) <> 4 OR v_parts[1] <> 'k1' THEN
+  -- 3. Validasi format & waktu 3 detik (toleransi +-1 bucket, tahan Caps Lock & CR/LF)
+  p_payload := regexp_replace(trim(coalesce(p_payload, '')), '[\x00-\x1F\x7F]', '', 'g');
+  IF position('\' IN p_payload) > 0 AND lower(p_payload) ~ '^k1\\' THEN
+    p_payload := replace(p_payload, '\', '|');
+  END IF;
+  v_parts := string_to_array(p_payload, '|');
+  IF array_length(v_parts, 1) <> 4 OR lower(v_parts[1]) <> 'k1' THEN
     RETURN jsonb_build_object('ok', false, 'reason', 'FORMAT_INVALID', 'message', 'Format QR layar tidak dikenali.');
   END IF;
 
-  v_kiosk_id := v_parts[2]::UUID;
-  v_bucket := v_parts[3]::BIGINT;
-  v_sig := v_parts[4];
+  BEGIN
+    v_kiosk_id := trim(v_parts[2])::UUID;
+    v_bucket := trim(v_parts[3])::BIGINT;
+    v_sig := lower(trim(v_parts[4]));
+  EXCEPTION WHEN OTHERS THEN
+    RETURN jsonb_build_object('ok', false, 'reason', 'FORMAT_INVALID', 'message', 'Data QR layar tidak valid.');
+  END;
 
-  v_now_bucket := floor(extract(epoch FROM clock_timestamp()) * 1000 / 5000)::BIGINT;
+  v_now_bucket := floor(extract(epoch FROM clock_timestamp()) * 1000 / 3000)::BIGINT;
   IF abs(v_now_bucket - v_bucket) > 1 THEN
-    RETURN jsonb_build_object('ok', false, 'reason', 'QR_EXPIRED', 'message', 'QR kedaluwarsa (>5 detik). Scan QR terbaru di layar.');
+    RETURN jsonb_build_object('ok', false, 'reason', 'QR_EXPIRED', 'message', 'QR kedaluwarsa (>3 detik). Scan QR terbaru di layar.');
   END IF;
 
   SELECT qr_secret INTO v_secret FROM public.kiosk_screens WHERE id = v_kiosk_id AND is_active = true;
@@ -464,39 +491,596 @@ BEGIN
     RETURN jsonb_build_object('ok', false, 'reason', 'SIGNATURE_MISMATCH', 'message', 'Tanda tangan QR tidak valid.');
   END IF;
 
-  -- 4. Catat absensi & cegah dobel di hari yang sama
+  -- 4. Catat absensi & cegah dobel di hari yang sama secara atomik per akun
   IF p_actor_type = 'student' THEN
+    PERFORM pg_advisory_xact_lock(hashtext('att_s:' || p_actor_id::TEXT || ':' || v_local_date::TEXT));
     IF EXISTS (
       SELECT 1 FROM public.attendance_records
       WHERE student_id = p_actor_id
-        AND (scanned_at AT TIME ZONE 'Asia/Jakarta')::DATE = v_local_date
+        AND scanned_at >= v_day_start
+        AND scanned_at < v_day_end
     ) THEN
       RETURN jsonb_build_object('ok', false, 'reason', 'ALREADY_ATTENDED', 'message', 'Anda sudah absen hari ini.');
     END IF;
 
     INSERT INTO public.attendance_records (student_id, qr_bucket, qr_token, status)
     VALUES (p_actor_id, v_bucket, v_sig, 'hadir')
+    ON CONFLICT (student_id, qr_bucket) DO NOTHING
     RETURNING id INTO v_record_id;
+
+    IF v_record_id IS NULL THEN
+      RETURN jsonb_build_object('ok', false, 'reason', 'ALREADY_ATTENDED', 'message', 'Anda sudah absen hari ini.');
+    END IF;
 
     RETURN jsonb_build_object('ok', true, 'record_id', v_record_id, 'status', 'Hadir', 'message', 'Absensi berhasil: Hadir');
   ELSIF p_actor_type = 'teacher' THEN
+    PERFORM pg_advisory_xact_lock(hashtext('att_t:' || p_actor_id::TEXT || ':' || v_local_date::TEXT));
     IF EXISTS (
       SELECT 1 FROM public.teacher_attendance_records
       WHERE teacher_id = p_actor_id
-        AND (scanned_at AT TIME ZONE 'Asia/Jakarta')::DATE = v_local_date
+        AND scanned_at >= v_day_start
+        AND scanned_at < v_day_end
     ) THEN
       RETURN jsonb_build_object('ok', false, 'reason', 'ALREADY_ATTENDED', 'message', 'Guru sudah absen hari ini.');
     END IF;
 
     INSERT INTO public.teacher_attendance_records (teacher_id, qr_bucket, qr_token, status)
     VALUES (p_actor_id, v_bucket, v_sig, 'masuk')
+    ON CONFLICT (teacher_id, qr_bucket) DO NOTHING
     RETURNING id INTO v_record_id;
+
+    IF v_record_id IS NULL THEN
+      RETURN jsonb_build_object('ok', false, 'reason', 'ALREADY_ATTENDED', 'message', 'Guru sudah absen hari ini.');
+    END IF;
 
     UPDATE public.teachers SET today_status = 'masuk' WHERE id = p_actor_id;
     RETURN jsonb_build_object('ok', true, 'record_id', v_record_id, 'status', 'Masuk', 'message', 'Absensi guru berhasil: Masuk');
   END IF;
 
   RETURN jsonb_build_object('ok', false, 'message', 'Peran tidak valid.');
+END;
+$$;
+
+-- ============================================================================
+-- RPC: SCAN QR DINAMIS MURID & GURU + BARCODE KARTU (CASHCOW HC-P10 READY)
+-- ============================================================================
+DROP FUNCTION IF EXISTS public.verify_qr_attendance(TEXT, UUID, TEXT);
+CREATE OR REPLACE FUNCTION public.verify_qr_attendance(
+  p_payload TEXT,
+  p_teacher_id UUID DEFAULT NULL,
+  p_status TEXT DEFAULT 'hadir'
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_clean TEXT;
+  v_parts TEXT[];
+  v_student_id UUID;
+  v_nisn TEXT;
+  v_bucket BIGINT;
+  v_sig TEXT;
+  v_now_bucket BIGINT;
+  v_student RECORD;
+  v_expected_sig TEXT;
+  v_settings RECORD;
+  v_local_now TIMESTAMPTZ;
+  v_local_date DATE;
+  v_local_time TIME;
+  v_day_start TIMESTAMPTZ;
+  v_day_end TIMESTAMPTZ;
+  v_dow SMALLINT;
+  v_safe_status TEXT;
+  v_record_id UUID;
+  v_scanned_at TIMESTAMPTZ;
+BEGIN
+  v_local_now := clock_timestamp() AT TIME ZONE 'Asia/Jakarta';
+  v_local_date := v_local_now::DATE;
+  v_local_time := v_local_now::TIME;
+  v_day_start := (v_local_date::TIMESTAMP AT TIME ZONE 'Asia/Jakarta');
+  v_day_end := ((v_local_date + 1)::TIMESTAMP AT TIME ZONE 'Asia/Jakarta');
+  v_dow := EXTRACT(ISODOW FROM v_local_now)::SMALLINT;
+
+  IF EXISTS (SELECT 1 FROM public.holidays WHERE holiday_date = v_local_date) THEN
+    RETURN jsonb_build_object('ok', false, 'reason', 'HOLIDAY', 'message', 'Hari ini Libur. Absensi QR ditutup.');
+  END IF;
+
+  SELECT * INTO v_settings FROM public.school_settings WHERE id = 1;
+  IF FOUND THEN
+    IF NOT (v_dow = ANY(v_settings.active_days)) THEN
+      RETURN jsonb_build_object('ok', false, 'reason', 'INACTIVE_DAY', 'message', 'Hari ini bukan hari aktif absensi.');
+    END IF;
+    IF v_local_time < v_settings.attendance_open_time OR v_local_time > v_settings.attendance_close_time THEN
+      RETURN jsonb_build_object('ok', false, 'reason', 'OUTSIDE_HOURS', 'message', 'Di luar jam buka/tutup absensi.');
+    END IF;
+  END IF;
+
+  v_clean := regexp_replace(trim(coalesce(p_payload, '')), '[\x00-\x1F\x7F]', '', 'g');
+  IF position('\' IN v_clean) > 0 AND lower(v_clean) ~ '^v1\\' THEN
+    v_clean := replace(v_clean, '\', '|');
+  END IF;
+
+  v_parts := string_to_array(v_clean, '|');
+  IF array_length(v_parts, 1) <> 5 OR lower(v_parts[1]) <> 'v1' THEN
+    RETURN jsonb_build_object('ok', false, 'reason', 'FORMAT_INVALID', 'message', 'Format QR murid tidak dikenali.');
+  END IF;
+
+  BEGIN
+    v_student_id := trim(v_parts[2])::UUID;
+    v_nisn := trim(v_parts[3]);
+    v_bucket := trim(v_parts[4])::BIGINT;
+    v_sig := lower(trim(v_parts[5]));
+  EXCEPTION WHEN OTHERS THEN
+    RETURN jsonb_build_object('ok', false, 'reason', 'FORMAT_INVALID', 'message', 'Struktur payload QR murid tidak valid.');
+  END;
+
+  v_now_bucket := floor(extract(epoch FROM clock_timestamp()) * 1000 / 3000)::BIGINT;
+  IF abs(v_now_bucket - v_bucket) > 1 THEN
+    RETURN jsonb_build_object('ok', false, 'reason', 'QR_EXPIRED', 'message', 'QR kedaluwarsa (>3 detik). Minta murid tunjukkan QR terbaru.');
+  END IF;
+
+  SELECT
+    s.id, s.nisn, s.full_name, s.photo_url, s.qr_secret,
+    c.name AS class_name
+  INTO v_student
+  FROM public.students s
+  LEFT JOIN public.classes c ON c.id = s.class_id
+  WHERE s.id = v_student_id
+    AND s.nisn = v_nisn
+    AND s.is_active = true;
+
+  IF NOT FOUND THEN
+    RETURN jsonb_build_object('ok', false, 'reason', 'STUDENT_NOT_FOUND', 'message', 'Data murid tidak ditemukan atau akun nonaktif.');
+  END IF;
+
+  v_expected_sig := encode(
+    hmac(v_student_id::TEXT || '|' || v_nisn || '|' || v_bucket::TEXT, v_student.qr_secret, 'sha256'),
+    'hex'
+  );
+  IF v_sig <> v_expected_sig THEN
+    RETURN jsonb_build_object('ok', false, 'reason', 'SIGNATURE_MISMATCH', 'message', 'Tanda tangan QR murid tidak valid.');
+  END IF;
+
+  PERFORM pg_advisory_xact_lock(hashtext('att_s:' || v_student.id::TEXT || ':' || v_local_date::TEXT));
+
+  IF EXISTS (
+    SELECT 1 FROM public.attendance_records
+    WHERE student_id = v_student.id
+      AND scanned_at >= v_day_start
+      AND scanned_at < v_day_end
+  ) THEN
+    RETURN jsonb_build_object(
+      'ok', false,
+      'reason', 'ALREADY_ATTENDED',
+      'actor_type', 'student',
+      'student_id', v_student.id,
+      'student_name', v_student.full_name,
+      'nisn', v_student.nisn,
+      'class_name', coalesce(v_student.class_name, '-'),
+      'photo_url', v_student.photo_url,
+      'message', v_student.full_name || ' sudah tercatat hadir hari ini.'
+    );
+  END IF;
+
+  v_safe_status := CASE
+    WHEN lower(coalesce(p_status, 'hadir')) IN ('hadir', 'terlambat', 'izin', 'sakit', 'alpa')
+      THEN lower(p_status)
+    ELSE 'hadir'
+  END;
+
+  INSERT INTO public.attendance_records (
+    student_id, scanned_by_teacher_id, qr_bucket, qr_token, status
+  )
+  VALUES (v_student.id, p_teacher_id, v_bucket, v_sig, v_safe_status)
+  ON CONFLICT (student_id, qr_bucket) DO NOTHING
+  RETURNING id, scanned_at INTO v_record_id, v_scanned_at;
+
+  IF v_record_id IS NULL THEN
+    RETURN jsonb_build_object(
+      'ok', false,
+      'reason', 'ALREADY_ATTENDED',
+      'actor_type', 'student',
+      'student_id', v_student.id,
+      'student_name', v_student.full_name,
+      'nisn', v_student.nisn,
+      'class_name', coalesce(v_student.class_name, '-'),
+      'photo_url', v_student.photo_url,
+      'message', v_student.full_name || ' sudah tercatat hadir hari ini.'
+    );
+  END IF;
+
+  RETURN jsonb_build_object(
+    'ok', true,
+    'actor_type', 'student',
+    'record_id', v_record_id,
+    'student_id', v_student.id,
+    'student_name', v_student.full_name,
+    'nisn', v_student.nisn,
+    'class_name', coalesce(v_student.class_name, '-'),
+    'photo_url', v_student.photo_url,
+    'status', initcap(v_safe_status),
+    'scanned_at', v_scanned_at,
+    'message', 'Absensi ' || v_student.full_name || ' berhasil tercatat.'
+  );
+END;
+$$;
+
+DROP FUNCTION IF EXISTS public.verify_teacher_qr_attendance(TEXT);
+CREATE OR REPLACE FUNCTION public.verify_teacher_qr_attendance(p_payload TEXT)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_clean TEXT;
+  v_parts TEXT[];
+  v_teacher_id UUID;
+  v_nip TEXT;
+  v_bucket BIGINT;
+  v_sig TEXT;
+  v_now_bucket BIGINT;
+  v_teacher RECORD;
+  v_expected_sig TEXT;
+  v_settings RECORD;
+  v_local_now TIMESTAMPTZ;
+  v_local_date DATE;
+  v_local_time TIME;
+  v_day_start TIMESTAMPTZ;
+  v_day_end TIMESTAMPTZ;
+  v_dow SMALLINT;
+  v_record_id UUID;
+  v_scanned_at TIMESTAMPTZ;
+BEGIN
+  v_local_now := clock_timestamp() AT TIME ZONE 'Asia/Jakarta';
+  v_local_date := v_local_now::DATE;
+  v_local_time := v_local_now::TIME;
+  v_day_start := (v_local_date::TIMESTAMP AT TIME ZONE 'Asia/Jakarta');
+  v_day_end := ((v_local_date + 1)::TIMESTAMP AT TIME ZONE 'Asia/Jakarta');
+  v_dow := EXTRACT(ISODOW FROM v_local_now)::SMALLINT;
+
+  IF EXISTS (SELECT 1 FROM public.holidays WHERE holiday_date = v_local_date) THEN
+    RETURN jsonb_build_object('ok', false, 'reason', 'HOLIDAY', 'message', 'Hari ini Libur. Absensi QR ditutup.');
+  END IF;
+
+  SELECT * INTO v_settings FROM public.school_settings WHERE id = 1;
+  IF FOUND THEN
+    IF NOT (v_dow = ANY(v_settings.active_days)) THEN
+      RETURN jsonb_build_object('ok', false, 'reason', 'INACTIVE_DAY', 'message', 'Hari ini bukan hari aktif absensi.');
+    END IF;
+    IF v_local_time < v_settings.attendance_open_time OR v_local_time > v_settings.attendance_close_time THEN
+      RETURN jsonb_build_object('ok', false, 'reason', 'OUTSIDE_HOURS', 'message', 'Di luar jam buka/tutup absensi.');
+    END IF;
+  END IF;
+
+  v_clean := regexp_replace(trim(coalesce(p_payload, '')), '[\x00-\x1F\x7F]', '', 'g');
+  IF position('\' IN v_clean) > 0 AND lower(v_clean) ~ '^t1\\' THEN
+    v_clean := replace(v_clean, '\', '|');
+  END IF;
+
+  v_parts := string_to_array(v_clean, '|');
+  IF array_length(v_parts, 1) <> 5 OR lower(v_parts[1]) <> 't1' THEN
+    RETURN jsonb_build_object('ok', false, 'reason', 'FORMAT_INVALID', 'message', 'Format QR guru tidak dikenali.');
+  END IF;
+
+  BEGIN
+    v_teacher_id := trim(v_parts[2])::UUID;
+    v_nip := trim(v_parts[3]);
+    v_bucket := trim(v_parts[4])::BIGINT;
+    v_sig := lower(trim(v_parts[5]));
+  EXCEPTION WHEN OTHERS THEN
+    RETURN jsonb_build_object('ok', false, 'reason', 'FORMAT_INVALID', 'message', 'Struktur payload QR guru tidak valid.');
+  END;
+
+  v_now_bucket := floor(extract(epoch FROM clock_timestamp()) * 1000 / 3000)::BIGINT;
+  IF abs(v_now_bucket - v_bucket) > 1 THEN
+    RETURN jsonb_build_object('ok', false, 'reason', 'QR_EXPIRED', 'message', 'QR guru kedaluwarsa (>3 detik). Minta guru tunjukkan QR terbaru.');
+  END IF;
+
+  SELECT id, nip, full_name, subject, photo_url, qr_secret
+  INTO v_teacher
+  FROM public.teachers
+  WHERE id = v_teacher_id
+    AND nip = v_nip
+    AND is_active = true;
+
+  IF NOT FOUND THEN
+    RETURN jsonb_build_object('ok', false, 'reason', 'TEACHER_NOT_FOUND', 'message', 'Data guru tidak ditemukan atau akun nonaktif.');
+  END IF;
+
+  v_expected_sig := encode(
+    hmac(v_teacher_id::TEXT || '|' || v_nip || '|' || v_bucket::TEXT, v_teacher.qr_secret, 'sha256'),
+    'hex'
+  );
+  IF v_sig <> v_expected_sig THEN
+    RETURN jsonb_build_object('ok', false, 'reason', 'SIGNATURE_MISMATCH', 'message', 'Tanda tangan QR guru tidak valid.');
+  END IF;
+
+  PERFORM pg_advisory_xact_lock(hashtext('att_t:' || v_teacher.id::TEXT || ':' || v_local_date::TEXT));
+
+  IF EXISTS (
+    SELECT 1 FROM public.teacher_attendance_records
+    WHERE teacher_id = v_teacher.id
+      AND scanned_at >= v_day_start
+      AND scanned_at < v_day_end
+  ) THEN
+    RETURN jsonb_build_object(
+      'ok', false,
+      'reason', 'ALREADY_ATTENDED',
+      'actor_type', 'teacher',
+      'teacher_id', v_teacher.id,
+      'teacher_name', v_teacher.full_name,
+      'nip', v_teacher.nip,
+      'subject', v_teacher.subject,
+      'photo_url', v_teacher.photo_url,
+      'message', v_teacher.full_name || ' sudah tercatat masuk hari ini.'
+    );
+  END IF;
+
+  INSERT INTO public.teacher_attendance_records (teacher_id, qr_bucket, qr_token, status)
+  VALUES (v_teacher.id, v_bucket, v_sig, 'masuk')
+  ON CONFLICT (teacher_id, qr_bucket) DO NOTHING
+  RETURNING id, scanned_at INTO v_record_id, v_scanned_at;
+
+  IF v_record_id IS NULL THEN
+    RETURN jsonb_build_object(
+      'ok', false,
+      'reason', 'ALREADY_ATTENDED',
+      'actor_type', 'teacher',
+      'teacher_id', v_teacher.id,
+      'teacher_name', v_teacher.full_name,
+      'nip', v_teacher.nip,
+      'subject', v_teacher.subject,
+      'photo_url', v_teacher.photo_url,
+      'message', v_teacher.full_name || ' sudah tercatat masuk hari ini.'
+    );
+  END IF;
+
+  UPDATE public.teachers SET today_status = 'masuk' WHERE id = v_teacher.id;
+
+  RETURN jsonb_build_object(
+    'ok', true,
+    'actor_type', 'teacher',
+    'record_id', v_record_id,
+    'teacher_id', v_teacher.id,
+    'teacher_name', v_teacher.full_name,
+    'nip', v_teacher.nip,
+    'subject', v_teacher.subject,
+    'photo_url', v_teacher.photo_url,
+    'status', 'Masuk',
+    'scanned_at', v_scanned_at,
+    'message', 'Absensi guru berhasil: Masuk'
+  );
+END;
+$$;
+
+DROP FUNCTION IF EXISTS public.verify_scanner_attendance(TEXT, UUID, TEXT);
+CREATE OR REPLACE FUNCTION public.verify_scanner_attendance(
+  p_payload TEXT,
+  p_scanned_by_teacher_id UUID DEFAULT NULL,
+  p_scanner_source TEXT DEFAULT 'hc_p10'
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_clean TEXT;
+  v_lookup TEXT;
+  v_role_hint TEXT := '';
+  v_settings RECORD;
+  v_local_now TIMESTAMPTZ;
+  v_local_date DATE;
+  v_local_time TIME;
+  v_day_start TIMESTAMPTZ;
+  v_day_end TIMESTAMPTZ;
+  v_dow SMALLINT;
+  v_now_bucket BIGINT;
+  v_token TEXT;
+  v_student RECORD;
+  v_teacher RECORD;
+  v_record_id UUID;
+  v_scanned_at TIMESTAMPTZ;
+BEGIN
+  v_clean := regexp_replace(trim(coalesce(p_payload, '')), '[\x00-\x1F\x7F]', '', 'g');
+  IF v_clean = '' THEN
+    RETURN jsonb_build_object('ok', false, 'reason', 'EMPTY_PAYLOAD', 'message', 'Hasil scan kosong.');
+  END IF;
+
+  IF position('\' IN v_clean) > 0 AND lower(v_clean) ~ '^(v1|t1|k1|student|teacher)\\' THEN
+    v_clean := replace(v_clean, '\', '|');
+  END IF;
+
+  IF lower(v_clean) LIKE 'v1|%' THEN
+    RETURN public.verify_qr_attendance(v_clean, p_scanned_by_teacher_id, 'hadir');
+  ELSIF lower(v_clean) LIKE 't1|%' THEN
+    RETURN public.verify_teacher_qr_attendance(v_clean);
+  ELSIF lower(v_clean) LIKE 'k1|%' THEN
+    RETURN jsonb_build_object(
+      'ok', false,
+      'reason', 'KIOSK_QR_SCANNED',
+      'message', 'QR ini adalah QR Layar Kiosk untuk dipindai HP siswa/guru, bukan ke scanner HC-P10.'
+    );
+  END IF;
+
+  -- Dukungan barcode kartu fisik 1D/2D (student|<nisn>, teacher|<nip>, atau NISN/NIP langsung)
+  v_local_now := clock_timestamp() AT TIME ZONE 'Asia/Jakarta';
+  v_local_date := v_local_now::DATE;
+  v_local_time := v_local_now::TIME;
+  v_day_start := (v_local_date::TIMESTAMP AT TIME ZONE 'Asia/Jakarta');
+  v_day_end := ((v_local_date + 1)::TIMESTAMP AT TIME ZONE 'Asia/Jakarta');
+  v_dow := EXTRACT(ISODOW FROM v_local_now)::SMALLINT;
+
+  IF EXISTS (SELECT 1 FROM public.holidays WHERE holiday_date = v_local_date) THEN
+    RETURN jsonb_build_object('ok', false, 'reason', 'HOLIDAY', 'message', 'Hari ini Libur. Absensi ditutup.');
+  END IF;
+
+  SELECT * INTO v_settings FROM public.school_settings WHERE id = 1;
+  IF FOUND THEN
+    IF NOT (v_dow = ANY(v_settings.active_days)) THEN
+      RETURN jsonb_build_object('ok', false, 'reason', 'INACTIVE_DAY', 'message', 'Hari ini bukan hari aktif absensi.');
+    END IF;
+    IF v_local_time < v_settings.attendance_open_time OR v_local_time > v_settings.attendance_close_time THEN
+      RETURN jsonb_build_object('ok', false, 'reason', 'OUTSIDE_HOURS', 'message', 'Di luar jam buka/tutup absensi.');
+    END IF;
+  END IF;
+
+  IF lower(v_clean) LIKE 'student|%' THEN
+    v_role_hint := 'student';
+    v_lookup := trim(substr(v_clean, 9));
+  ELSIF lower(v_clean) LIKE 'teacher|%' THEN
+    v_role_hint := 'teacher';
+    v_lookup := trim(substr(v_clean, 9));
+  ELSE
+    v_lookup := v_clean;
+  END IF;
+
+  v_now_bucket := floor(extract(epoch FROM clock_timestamp()) * 1000 / 3000)::BIGINT;
+  v_token := coalesce(nullif(trim(p_scanner_source), ''), 'hc_p10') || ':' || left(v_lookup, 64);
+
+  IF v_role_hint IN ('', 'student') THEN
+    SELECT
+      s.id, s.nisn, s.full_name, s.photo_url,
+      c.name AS class_name
+    INTO v_student
+    FROM public.students s
+    LEFT JOIN public.classes c ON c.id = s.class_id
+    WHERE s.is_active = true
+      AND (s.nisn = v_lookup OR s.id::TEXT = lower(v_lookup))
+    LIMIT 1;
+
+    IF FOUND THEN
+      PERFORM pg_advisory_xact_lock(hashtext('att_s:' || v_student.id::TEXT || ':' || v_local_date::TEXT));
+      IF EXISTS (
+        SELECT 1 FROM public.attendance_records
+        WHERE student_id = v_student.id
+          AND scanned_at >= v_day_start
+          AND scanned_at < v_day_end
+      ) THEN
+        RETURN jsonb_build_object(
+          'ok', false,
+          'reason', 'ALREADY_ATTENDED',
+          'actor_type', 'student',
+          'student_id', v_student.id,
+          'student_name', v_student.full_name,
+          'nisn', v_student.nisn,
+          'class_name', coalesce(v_student.class_name, '-'),
+          'photo_url', v_student.photo_url,
+          'message', v_student.full_name || ' sudah tercatat hadir hari ini.'
+        );
+      END IF;
+
+      INSERT INTO public.attendance_records (
+        student_id, scanned_by_teacher_id, qr_bucket, qr_token, status
+      )
+      VALUES (v_student.id, p_scanned_by_teacher_id, v_now_bucket, v_token, 'hadir')
+      ON CONFLICT (student_id, qr_bucket) DO NOTHING
+      RETURNING id, scanned_at INTO v_record_id, v_scanned_at;
+
+      IF v_record_id IS NULL THEN
+        RETURN jsonb_build_object(
+          'ok', false,
+          'reason', 'ALREADY_ATTENDED',
+          'actor_type', 'student',
+          'student_id', v_student.id,
+          'student_name', v_student.full_name,
+          'nisn', v_student.nisn,
+          'class_name', coalesce(v_student.class_name, '-'),
+          'photo_url', v_student.photo_url,
+          'message', v_student.full_name || ' sudah tercatat hadir hari ini.'
+        );
+      END IF;
+
+      RETURN jsonb_build_object(
+        'ok', true,
+        'actor_type', 'student',
+        'record_id', v_record_id,
+        'student_id', v_student.id,
+        'student_name', v_student.full_name,
+        'nisn', v_student.nisn,
+        'class_name', coalesce(v_student.class_name, '-'),
+        'photo_url', v_student.photo_url,
+        'status', 'Hadir',
+        'scanned_at', v_scanned_at,
+        'message', 'Absensi kartu siswa berhasil: ' || v_student.full_name
+      );
+    END IF;
+  END IF;
+
+  IF v_role_hint IN ('', 'teacher') THEN
+    SELECT id, nip, full_name, subject, photo_url
+    INTO v_teacher
+    FROM public.teachers
+    WHERE is_active = true
+      AND (nip = v_lookup OR id::TEXT = lower(v_lookup))
+    LIMIT 1;
+
+    IF FOUND THEN
+      PERFORM pg_advisory_xact_lock(hashtext('att_t:' || v_teacher.id::TEXT || ':' || v_local_date::TEXT));
+      IF EXISTS (
+        SELECT 1 FROM public.teacher_attendance_records
+        WHERE teacher_id = v_teacher.id
+          AND scanned_at >= v_day_start
+          AND scanned_at < v_day_end
+      ) THEN
+        RETURN jsonb_build_object(
+          'ok', false,
+          'reason', 'ALREADY_ATTENDED',
+          'actor_type', 'teacher',
+          'teacher_id', v_teacher.id,
+          'teacher_name', v_teacher.full_name,
+          'nip', v_teacher.nip,
+          'subject', v_teacher.subject,
+          'photo_url', v_teacher.photo_url,
+          'message', v_teacher.full_name || ' sudah tercatat masuk hari ini.'
+        );
+      END IF;
+
+      INSERT INTO public.teacher_attendance_records (teacher_id, qr_bucket, qr_token, status)
+      VALUES (v_teacher.id, v_now_bucket, v_token, 'masuk')
+      ON CONFLICT (teacher_id, qr_bucket) DO NOTHING
+      RETURNING id, scanned_at INTO v_record_id, v_scanned_at;
+
+      IF v_record_id IS NULL THEN
+        RETURN jsonb_build_object(
+          'ok', false,
+          'reason', 'ALREADY_ATTENDED',
+          'actor_type', 'teacher',
+          'teacher_id', v_teacher.id,
+          'teacher_name', v_teacher.full_name,
+          'nip', v_teacher.nip,
+          'subject', v_teacher.subject,
+          'photo_url', v_teacher.photo_url,
+          'message', v_teacher.full_name || ' sudah tercatat masuk hari ini.'
+        );
+      END IF;
+
+      UPDATE public.teachers SET today_status = 'masuk' WHERE id = v_teacher.id;
+
+      RETURN jsonb_build_object(
+        'ok', true,
+        'actor_type', 'teacher',
+        'record_id', v_record_id,
+        'teacher_id', v_teacher.id,
+        'teacher_name', v_teacher.full_name,
+        'nip', v_teacher.nip,
+        'subject', v_teacher.subject,
+        'photo_url', v_teacher.photo_url,
+        'status', 'Masuk',
+        'scanned_at', v_scanned_at,
+        'message', 'Absensi kartu guru berhasil: ' || v_teacher.full_name
+      );
+    END IF;
+  END IF;
+
+  RETURN jsonb_build_object(
+    'ok', false,
+    'reason', 'FORMAT_INVALID',
+    'message', 'QR atau barcode kartu (' || left(v_lookup, 32) || ') tidak terdaftar atau tidak aktif.'
+  );
 END;
 $$;
 
@@ -605,6 +1189,111 @@ BEGIN
 END;
 $$;
 
+-- Batch RPC untuk scan QR serentak dan import ribuan siswa/guru cepat
+DROP FUNCTION IF EXISTS public.verify_scanner_attendance_batch(JSONB, UUID, TEXT);
+CREATE OR REPLACE FUNCTION public.verify_scanner_attendance_batch(
+  p_payloads JSONB,
+  p_scanned_by_teacher_id UUID DEFAULT NULL,
+  p_scanner_source TEXT DEFAULT 'hc_p10'
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_item TEXT;
+  v_results JSONB := '[]'::JSONB;
+  v_res JSONB;
+BEGIN
+  IF p_payloads IS NULL OR jsonb_typeof(p_payloads) <> 'array' THEN
+    RETURN jsonb_build_object('ok', false, 'results', '[]'::JSONB, 'message', 'Payload batch harus array.');
+  END IF;
+
+  FOR v_item IN SELECT jsonb_array_elements_text(p_payloads)
+  LOOP
+    v_res := public.verify_scanner_attendance(v_item, p_scanned_by_teacher_id, p_scanner_source);
+    v_results := v_results || jsonb_build_array(v_res);
+  END LOOP;
+
+  RETURN jsonb_build_object('ok', true, 'count', jsonb_array_length(v_results), 'results', v_results);
+END;
+$$;
+
+DROP FUNCTION IF EXISTS public.staff_bulk_upsert_students(JSONB);
+CREATE OR REPLACE FUNCTION public.staff_bulk_upsert_students(p_rows JSONB)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_item JSONB;
+  v_saved INTEGER := 0;
+  v_nisn TEXT;
+  v_name TEXT;
+BEGIN
+  IF p_rows IS NULL OR jsonb_typeof(p_rows) <> 'array' THEN
+    RETURN jsonb_build_object('ok', false, 'saved', 0, 'message', 'Data siswa harus array.');
+  END IF;
+
+  FOR v_item IN SELECT jsonb_array_elements(p_rows)
+  LOOP
+    v_nisn := trim(coalesce(v_item->>'nisn', ''));
+    v_name := trim(coalesce(v_item->>'full_name', ''));
+    IF v_nisn = '' OR v_name = '' THEN CONTINUE; END IF;
+    PERFORM public.staff_upsert_student(
+      v_nisn,
+      v_name,
+      coalesce(v_item->>'class_name', ''),
+      coalesce(nullif(trim(coalesce(v_item->>'pin', '')), ''), '123456'),
+      nullif(trim(coalesce(v_item->>'photo_url', '')), '')
+    );
+    v_saved := v_saved + 1;
+  END LOOP;
+
+  RETURN jsonb_build_object('ok', true, 'saved', v_saved);
+END;
+$$;
+
+DROP FUNCTION IF EXISTS public.staff_bulk_upsert_teachers(JSONB);
+CREATE OR REPLACE FUNCTION public.staff_bulk_upsert_teachers(p_rows JSONB)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_item JSONB;
+  v_saved INTEGER := 0;
+  v_nip TEXT;
+  v_name TEXT;
+BEGIN
+  IF p_rows IS NULL OR jsonb_typeof(p_rows) <> 'array' THEN
+    RETURN jsonb_build_object('ok', false, 'saved', 0, 'message', 'Data guru harus array.');
+  END IF;
+
+  FOR v_item IN SELECT jsonb_array_elements(p_rows)
+  LOOP
+    v_nip := trim(coalesce(v_item->>'nip', ''));
+    v_name := trim(coalesce(v_item->>'full_name', ''));
+    IF v_nip = '' OR v_name = '' THEN CONTINUE; END IF;
+    PERFORM public.staff_upsert_teacher(
+      v_nip,
+      v_name,
+      coalesce(nullif(trim(coalesce(v_item->>'subject', '')), ''), 'Umum'),
+      nullif(trim(coalesce(v_item->>'phone', '')), ''),
+      coalesce(nullif(trim(coalesce(v_item->>'pin', '')), ''), '123456'),
+      nullif(trim(coalesce(v_item->>'photo_url', '')), ''),
+      nullif(trim(coalesce(v_item->>'homeroom_class_name', '')), '')
+    );
+    v_saved := v_saved + 1;
+  END LOOP;
+
+  RETURN jsonb_build_object('ok', true, 'saved', v_saved);
+END;
+$$;
+
 -- ============================================================================
 -- GRANTS & RLS POLICIES
 -- ============================================================================
@@ -648,3 +1337,32 @@ BEGIN
   END LOOP;
 END;
 $$;
+
+GRANT EXECUTE ON FUNCTION public.needs_first_admin() TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.create_first_admin(TEXT, TEXT, TEXT) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.verify_admin_or_kiosk_login(TEXT, TEXT) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.admin_create_kiosk(TEXT, TEXT, TEXT) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.staff_reset_pin(TEXT, UUID, TEXT) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.verify_teacher_login(TEXT, TEXT) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.verify_student_login(TEXT, TEXT) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.verify_kiosk_qr_scan(TEXT, TEXT, UUID) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.verify_qr_attendance(TEXT, UUID, TEXT) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.verify_teacher_qr_attendance(TEXT) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.verify_scanner_attendance(TEXT, UUID, TEXT) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.verify_scanner_attendance_batch(JSONB, UUID, TEXT) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.staff_upsert_student(TEXT, TEXT, TEXT, TEXT, TEXT) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.staff_bulk_upsert_students(JSONB) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.staff_upsert_teacher(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.staff_bulk_upsert_teachers(JSONB) TO anon, authenticated;
+
+-- Aktifkan Realtime agar HP Murid & Guru langsung berubah ke approved.gif saat discan
+DO $$
+BEGIN
+  ALTER PUBLICATION supabase_realtime ADD TABLE public.attendance_records;
+EXCEPTION WHEN duplicate_object OR undefined_object THEN NULL;
+END $$;
+DO $$
+BEGIN
+  ALTER PUBLICATION supabase_realtime ADD TABLE public.teacher_attendance_records;
+EXCEPTION WHEN duplicate_object OR undefined_object THEN NULL;
+END $$;

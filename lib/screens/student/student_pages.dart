@@ -1,8 +1,12 @@
+import 'dart:async';
+import 'dart:math';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
-import 'package:mobile_scanner/mobile_scanner.dart';
+import 'package:qr_flutter/qr_flutter.dart';
 import '../../models/student_models.dart';
+import '../../services/device_attendance_bridge.dart';
+import '../../services/server_clock_sync.dart';
 import '../../services/student_service.dart';
 import '../../theme/app_theme.dart';
 
@@ -15,152 +19,224 @@ class StudentQrPage extends StatefulWidget {
 }
 
 class _StudentQrPageState extends State<StudentQrPage> {
-  bool _scannerOpen = true;
-  bool _busy = false;
-  Map<String, dynamic>? _result;
-  final _manualCtrl = TextEditingController();
+  Timer? _qrTimer;
+  int _lastBucket = 0;
+  String _lastDayKey = '';
+  bool _wasAttendedToday = false;
+  bool _brightnessBoosted = false;
+  int _pollTicks = 0;
+  int _nextPollTick = 2;
+  final _rng = Random();
 
-  @override
-  void dispose() {
-    _manualCtrl.dispose();
-    super.dispose();
+  void _syncBrightness(bool shouldMax) {
+    if (_brightnessBoosted == shouldMax) return;
+    _brightnessBoosted = shouldMax;
+    unawaited(DeviceAttendanceBridge.setMaxBrightness(shouldMax));
   }
 
-  Future<void> _handleScan(String raw) async {
-    if (_busy || raw.trim().isEmpty) return;
-    setState(() {
-      _busy = true;
-      _scannerOpen = false;
-    });
-    try {
-      final res = await widget.service.scanKioskQr(raw);
-      if (mounted) setState(() => _result = res);
-    } catch (e) {
-      if (mounted) {
-        setState(() => _result = {'ok': false, 'message': 'Gagal scan: $e'});
+  @override
+  void initState() {
+    super.initState();
+    _wasAttendedToday = widget.service.hasAttendedToday;
+    unawaited(DeviceAttendanceBridge.enableAntiScreenshot());
+    _syncBrightness(!_wasAttendedToday);
+    widget.service.addListener(_onServiceUpdate);
+    widget.service.startAttendanceWatcher();
+    _syncClock();
+    unawaited(
+      ServerClockSync.ensureSynced(force: true).then((_) {
+        if (mounted) _syncClock(updateState: true);
+      }),
+    );
+    _qrTimer = Timer.periodic(const Duration(milliseconds: 500), (_) {
+      if (!mounted) return;
+      _pollTicks++;
+      // Fallback poll ~1-1.5 detik ber-jitter selain Realtime (<300ms) agar ribuan HP serentak tidak membanjiri server
+      if (!widget.service.hasAttendedToday && _pollTicks >= _nextPollTick) {
+        _pollTicks = 0;
+        _nextPollTick = 2 + _rng.nextInt(2);
+        unawaited(widget.service.refreshAttendanceQuick());
       }
-    } finally {
-      if (mounted) setState(() => _busy = false);
+      _syncClock(updateState: true);
+    });
+  }
+
+  void _onServiceUpdate() {
+    if (!mounted) return;
+    final nowAttended = widget.service.hasAttendedToday;
+    final student = widget.service.student;
+    if (!_wasAttendedToday && nowAttended && student != null) {
+      unawaited(DeviceAttendanceBridge.announceAttendance(student.fullName));
+    }
+    _syncBrightness(!nowAttended);
+    _wasAttendedToday = nowAttended;
+    setState(() {});
+  }
+
+  void _syncClock({bool updateState = false}) {
+    final localNow = DateTime.now();
+    final dayKey = '${localNow.year}-${localNow.month}-${localNow.day}';
+    final b = ServerClockSync.nowUtc().millisecondsSinceEpoch ~/ 3000;
+    if (!updateState) {
+      _lastBucket = b;
+      _lastDayKey = dayKey;
+    } else if (b != _lastBucket || dayKey != _lastDayKey) {
+      setState(() {
+        _lastBucket = b;
+        _lastDayKey = dayKey;
+      });
     }
   }
 
   @override
+  void dispose() {
+    _syncBrightness(false);
+    widget.service.removeListener(_onServiceUpdate);
+    widget.service.stopAttendanceWatcher();
+    _qrTimer?.cancel();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final student = widget.service.student;
     final attended = widget.service.hasAttendedToday;
     final todayRec = widget.service.todayAttendance;
+    final qrSize = (MediaQuery.sizeOf(context).width - 68).clamp(260.0, 340.0);
 
     return Scaffold(
-      appBar: AppBar(title: const Text('Scan QR Absensi')),
-      body: ListView(
-        padding: const EdgeInsets.all(18),
-        children: [
-          if (attended && _result == null)
-            Container(
-              padding: const EdgeInsets.all(24),
-              decoration: BoxDecoration(
-                color: AppTheme.surface,
-                borderRadius: BorderRadius.circular(22),
-                border: Border.all(color: AppTheme.border),
-              ),
-              child: Column(
-                children: [
-                  Image.asset(
-                    'icon-app/Student-Gif Icon/approved.gif',
-                    width: 110,
-                    height: 110,
-                  ),
-                  const SizedBox(height: 12),
-                  const Text(
-                    'Kamu sudah hadir hari ini',
-                    style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800),
-                  ),
-                  if (todayRec != null)
-                    Text(
-                      'Pukul ${DateFormat('HH:mm:ss').format(todayRec.scannedAt)}',
-                      style: const TextStyle(
-                        color: AppTheme.emerald,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                ],
-              ),
-            ),
-          const SizedBox(height: 12),
-          Container(
-            padding: const EdgeInsets.all(16),
-            decoration: BoxDecoration(
-              color: AppTheme.surface,
-              borderRadius: BorderRadius.circular(20),
-              border: Border.all(color: AppTheme.border),
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                if (_scannerOpen)
-                  ClipRRect(
-                    borderRadius: BorderRadius.circular(16),
-                    child: SizedBox(
-                      height: 260,
-                      child: MobileScanner(
-                        onDetect: (cap) {
-                          final code = cap.barcodes.firstOrNull?.rawValue;
-                          if (code != null && code.isNotEmpty) _handleScan(code);
-                        },
-                      ),
-                    ),
-                  ),
-                const SizedBox(height: 12),
-                ElevatedButton.icon(
-                  onPressed: _busy
-                      ? null
-                      : () => setState(() => _scannerOpen = !_scannerOpen),
-                  icon: Icon(_scannerOpen ? Icons.stop : Icons.qr_code_scanner),
-                  label: Text(_scannerOpen ? 'Tutup Kamera' : 'Buka Kamera Scan QR'),
+      appBar: AppBar(title: const Text('QR Absensi Siswa')),
+      body: RefreshIndicator(
+        onRefresh: widget.service.refreshAll,
+        color: AppTheme.royalBlue,
+        child: ListView(
+          physics: const AlwaysScrollableScrollPhysics(),
+          padding: const EdgeInsets.all(18),
+          children: [
+            if (attended) ...[
+              Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 24,
+                  vertical: 36,
                 ),
-                const SizedBox(height: 12),
-                Row(
+                decoration: BoxDecoration(
+                  color: Colors.white,
+                  borderRadius: BorderRadius.circular(22),
+                  border: Border.all(color: AppTheme.border),
+                ),
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
                   children: [
-                    Expanded(
-                      child: TextField(
-                        controller: _manualCtrl,
-                        decoration: const InputDecoration(
-                          hintText: 'Atau tempel kode QR layar (k1|...)',
+                    Image.asset(
+                      'icon-app/Student-Gif Icon/approved.gif',
+                      width: 150,
+                      height: 150,
+                    ),
+                    const SizedBox(height: 16),
+                    Text(
+                      DeviceAttendanceBridge.buildLockedStatusText(
+                        student?.fullName ?? 'Siswa',
+                      ),
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(
+                        fontSize: 18,
+                        fontWeight: FontWeight.w800,
+                        color: AppTheme.ink,
+                      ),
+                    ),
+                    if (todayRec != null) ...[
+                      const SizedBox(height: 8),
+                      Text(
+                        'Tercatat pukul ${DateFormat('HH:mm:ss').format(todayRec.scannedAt)}',
+                        style: const TextStyle(
+                          color: AppTheme.emerald,
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w700,
                         ),
                       ),
-                    ),
-                    const SizedBox(width: 8),
-                    ElevatedButton(
-                      onPressed: _busy ? null : () => _handleScan(_manualCtrl.text),
-                      child: const Text('Kirim'),
+                    ],
+                    const SizedBox(height: 12),
+                    const Text(
+                      'QR absensi terkunci dan dapat dibuka kembali besok.',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                        color: AppTheme.muted,
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w500,
+                      ),
                     ),
                   ],
                 ),
-              ],
-            ),
-          ),
-          if (_result != null) ...[
-            const SizedBox(height: 14),
-            Container(
-              padding: const EdgeInsets.all(16),
-              decoration: BoxDecoration(
-                color: _result!['ok'] == true
-                    ? const Color(0xFFECFDF5)
-                    : const Color(0xFFFEF2F2),
-                borderRadius: BorderRadius.circular(16),
-                border: Border.all(
-                  color: _result!['ok'] == true ? AppTheme.emerald : AppTheme.crimson,
+              ),
+            ] else if (student != null) ...[
+              Container(
+                padding: const EdgeInsets.all(20),
+                decoration: BoxDecoration(
+                  color: Colors.white,
+                  borderRadius: BorderRadius.circular(22),
+                  border: Border.all(color: AppTheme.border),
+                ),
+                child: Column(
+                  children: [
+                    Text(
+                      student.fullName,
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(
+                        fontWeight: FontWeight.w800,
+                        fontSize: 17,
+                        color: AppTheme.ink,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      '${student.className} • NISN ${student.nisn}',
+                      style: const TextStyle(
+                        fontSize: 13,
+                        color: AppTheme.muted,
+                      ),
+                    ),
+                    const SizedBox(height: 18),
+                    Container(
+                      padding: const EdgeInsets.all(6),
+                      decoration: BoxDecoration(
+                        color: Colors.white,
+                        borderRadius: BorderRadius.circular(18),
+                        border: Border.all(color: AppTheme.border),
+                      ),
+                      child: QrImageView(
+                        data: widget.service.generateStudentQrPayload(),
+                        version: QrVersions.auto,
+                        size: qrSize,
+                        padding: const EdgeInsets.all(10),
+                        backgroundColor: Colors.white,
+                        errorCorrectionLevel: QrErrorCorrectLevel.L,
+                        gapless: true,
+                        eyeStyle: const QrEyeStyle(
+                          eyeShape: QrEyeShape.square,
+                          color: Colors.black,
+                        ),
+                        dataModuleStyle: const QrDataModuleStyle(
+                          dataModuleShape: QrDataModuleShape.square,
+                          color: Colors.black,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 14),
+                    const Text(
+                      'Arahkan QR ini ke scanner absensi',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                        fontSize: 13,
+                        color: AppTheme.muted,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ],
                 ),
               ),
-              child: Text(
-                (_result!['message'] ?? '').toString(),
-                style: TextStyle(
-                  fontWeight: FontWeight.w700,
-                  color: _result!['ok'] == true ? AppTheme.emerald : AppTheme.crimson,
-                ),
-              ),
-            ),
+            ],
           ],
-        ],
+        ),
       ),
     );
   }

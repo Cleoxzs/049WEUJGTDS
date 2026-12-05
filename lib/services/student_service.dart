@@ -6,6 +6,9 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../models/student_models.dart';
+import 'hardware_scanner_helper.dart';
+import 'resilient_http_overrides.dart';
+import 'server_clock_sync.dart';
 
 class StudentService extends ChangeNotifier {
   static const _sessionStudentIdKey = 'portal_siswa_student_id';
@@ -23,15 +26,17 @@ class StudentService extends ChangeNotifier {
   List<Map<String, dynamic>> examAgendas = [];
 
   Timer? _autoRefreshTimer;
+  RealtimeChannel? _attendanceChannel;
   SupabaseClient get _client => Supabase.instance.client;
 
-  bool get hasAttendedToday {
-    final now = DateTime.now();
+  bool hasAttendedOn(DateTime date) {
     return attendance.any((a) =>
-        a.scannedAt.year == now.year &&
-        a.scannedAt.month == now.month &&
-        a.scannedAt.day == now.day);
+        a.scannedAt.year == date.year &&
+        a.scannedAt.month == date.month &&
+        a.scannedAt.day == date.day);
   }
+
+  bool get hasAttendedToday => hasAttendedOn(DateTime.now());
 
   StudentAttendance? get todayAttendance {
     final now = DateTime.now();
@@ -45,16 +50,47 @@ class StudentService extends ChangeNotifier {
     return null;
   }
 
-  /// QR dinamis 5 detik siswa: v1|<student_id>|<nisn>|<bucket_5s>|<hmac_sha256_hex>
+  /// QR dinamis 3 detik siswa: `v1|<student_id>|<nisn>|<bucket_3s>|<hmac_sha256_hex>`
   String generateStudentQrPayload({DateTime? now}) {
     final s = student!;
-    final utcNow = (now ?? DateTime.now()).toUtc();
-    final bucket = utcNow.millisecondsSinceEpoch ~/ 5000;
+    final utcNow = ServerClockSync.nowUtc(now);
+    final bucket = utcNow.millisecondsSinceEpoch ~/ 3000;
     final msg = '${s.id}|${s.nisn}|$bucket';
     final sig = Hmac(sha256, utf8.encode(s.qrSecret))
         .convert(utf8.encode(msg))
         .toString();
     return 'v1|${s.id}|${s.nisn}|$bucket|$sig';
+  }
+
+  void startAttendanceWatcher() {
+    final s = student;
+    if (s == null || _attendanceChannel != null) return;
+    try {
+      _attendanceChannel = _client
+          .channel('student_att_${s.id}')
+          .onPostgresChanges(
+            event: PostgresChangeEvent.insert,
+            schema: 'public',
+            table: 'attendance_records',
+            filter: PostgresChangeFilter(
+              type: PostgresChangeFilterType.eq,
+              column: 'student_id',
+              value: s.id,
+            ),
+            callback: (_) => unawaited(refreshAttendanceQuick()),
+          )
+          .subscribe();
+    } catch (_) {}
+  }
+
+  void stopAttendanceWatcher() {
+    final ch = _attendanceChannel;
+    _attendanceChannel = null;
+    if (ch != null) {
+      try {
+        unawaited(_client.removeChannel(ch));
+      } catch (_) {}
+    }
   }
 
   Future<void> restoreSession() async {
@@ -63,6 +99,7 @@ class StudentService extends ChangeNotifier {
     if (savedId == null || savedId.isEmpty) return;
 
     try {
+      unawaited(ServerClockSync.ensureSynced());
       await _loadStudentAndData(savedId);
       _startAutoRefresh();
     } catch (_) {}
@@ -78,9 +115,12 @@ class StudentService extends ChangeNotifier {
     notifyListeners();
 
     try {
-      final res = await _client.rpc(
-        'verify_student_login',
-        params: {'p_nisn': nisn.trim(), 'p_pin': pin.trim()},
+      unawaited(ServerClockSync.ensureSynced());
+      final res = await ResilientHttpOverrides.runWithRetry(
+        () => _client.rpc(
+          'verify_student_login',
+          params: {'p_nisn': nisn.trim(), 'p_pin': pin.trim()},
+        ),
       );
 
       final map = Map<String, dynamic>.from(res as Map);
@@ -97,27 +137,71 @@ class StudentService extends ChangeNotifier {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setString(_sessionStudentIdKey, student!.id);
 
-      await _loadAcademicData(student!);
+      await ResilientHttpOverrides.runWithRetry(
+        () => _loadAcademicData(student!),
+        maxAttempts: 2,
+      );
       _startAutoRefresh();
 
       isLoading = false;
       notifyListeners();
       return true;
     } catch (e) {
-      errorMessage = 'Gagal login ke Supabase: $e';
+      errorMessage = ResilientHttpOverrides.isTransientNetworkError(e)
+          ? 'Koneksi ke server Supabase terganggu ($e). Pastikan internet/Wi-Fi aktif lalu coba lagi.'
+          : 'Gagal login ke Supabase: $e';
       isLoading = false;
       notifyListeners();
       return false;
     }
   }
 
+  bool _checkingAttendance = false;
+
   Future<void> refreshAll() async {
     final s = student;
     if (s == null) return;
     try {
+      unawaited(ServerClockSync.ensureSynced());
       await _loadStudentAndData(s.id);
       notifyListeners();
     } catch (_) {}
+  }
+
+  String _todayWibStartUtcIso() {
+    final wibNow = DateTime.now().toUtc().add(const Duration(hours: 7));
+    final wibMidnightAsUtc = DateTime.utc(wibNow.year, wibNow.month, wibNow.day);
+    return wibMidnightAsUtc.subtract(const Duration(hours: 7)).toIso8601String();
+  }
+
+  /// Polling ringan khusus layar QR (hanya 1 baris hari ini agar hemat beban ribuan akun).
+  Future<void> refreshAttendanceQuick() async {
+    final s = student;
+    if (s == null || _checkingAttendance) return;
+    _checkingAttendance = true;
+    try {
+      final rows = await _client
+          .from('attendance_records')
+          .select('id, status, notes, scanned_at')
+          .eq('student_id', s.id)
+          .gte('scanned_at', _todayWibStartUtcIso())
+          .order('scanned_at', ascending: false)
+          .limit(1);
+
+      final list = rows as List;
+      if (list.isNotEmpty) {
+        final rec = StudentAttendance.fromJson(
+          Map<String, dynamic>.from(list.first as Map),
+        );
+        if (!attendance.any((a) => a.id == rec.id)) {
+          attendance = [rec, ...attendance];
+          notifyListeners();
+        }
+      }
+    } catch (_) {
+    } finally {
+      _checkingAttendance = false;
+    }
   }
 
   Future<void> _loadStudentAndData(String studentId) async {
@@ -139,15 +223,21 @@ class StudentService extends ChangeNotifier {
     await _loadAcademicData(student!);
   }
 
+  Future<void> _safe(Future<void> Function() task) async {
+    try {
+      await task();
+    } catch (_) {}
+  }
+
   Future<void> _loadAcademicData(StudentProfile s) async {
     await Future.wait([
-      _loadHolidayStatus(),
-      _loadAssignments(s),
-      _loadGrades(s.id),
-      _loadSchedules(s.classId),
-      _loadAnnouncements(s.classId),
-      _loadAttendance(s.id),
-      _loadExamAgendas(s.classId),
+      _safe(_loadHolidayStatus),
+      _safe(() => _loadAssignments(s)),
+      _safe(() => _loadGrades(s.id)),
+      _safe(() => _loadSchedules(s.classId)),
+      _safe(() => _loadAnnouncements(s.classId)),
+      _safe(() => _loadAttendance(s.id)),
+      _safe(() => _loadExamAgendas(s.classId)),
     ]);
   }
 
@@ -183,17 +273,34 @@ class StudentService extends ChangeNotifier {
       return;
     }
     final nowIso = DateTime.now().toUtc().toIso8601String();
-    final rows = await _client
-        .from('assignments')
-        .select('id, subject, title, description, attachment_url, release_at, due_at, allow_late, teachers(full_name)')
-        .eq('class_id', s.classId!)
-        .lte('release_at', nowIso)
-        .order('due_at', ascending: true);
+    dynamic rows;
+    try {
+      rows = await _client
+          .from('assignments')
+          .select('id, subject, title, description, attachment_url, release_at, due_at, allow_late, teachers(full_name)')
+          .eq('class_id', s.classId!)
+          .lte('release_at', nowIso)
+          .order('due_at', ascending: true);
+    } on PostgrestException {
+      rows = await _client
+          .from('assignments')
+          .select('id, subject, title, description, due_at, teachers(full_name)')
+          .eq('class_id', s.classId!)
+          .order('due_at', ascending: true);
+    }
 
-    final subRows = await _client
-        .from('assignment_submissions')
-        .select('assignment_id, answer_text, attachment_url, is_late, score, feedback')
-        .eq('student_id', s.id);
+    dynamic subRows;
+    try {
+      subRows = await _client
+          .from('assignment_submissions')
+          .select('assignment_id, answer_text, attachment_url, is_late, score, feedback')
+          .eq('student_id', s.id);
+    } on PostgrestException {
+      subRows = await _client
+          .from('assignment_submissions')
+          .select('assignment_id, answer_text, attachment_url, score, feedback')
+          .eq('student_id', s.id);
+    }
 
     final subMap = <String, Map<String, dynamic>>{};
     for (final r in (subRows as List)) {
@@ -287,8 +394,12 @@ class StudentService extends ChangeNotifier {
   Future<Map<String, dynamic>> scanKioskQr(String qrPayload) async {
     final s = student;
     if (s == null) return {'ok': false, 'message': 'Belum login.'};
+    final normalized = HardwareScannerHelper.normalizePayload(qrPayload);
+    if (normalized.isEmpty) {
+      return {'ok': false, 'message': 'Kode QR kosong.'};
+    }
     final res = await _client.rpc('verify_kiosk_qr_scan', params: {
-      'p_payload': qrPayload.trim(),
+      'p_payload': normalized,
       'p_actor_type': 'student',
       'p_actor_id': s.id,
     });
@@ -323,7 +434,7 @@ class StudentService extends ChangeNotifier {
 
   void _startAutoRefresh() {
     _autoRefreshTimer?.cancel();
-    _autoRefreshTimer = Timer.periodic(const Duration(seconds: 10), (_) {
+    _autoRefreshTimer = Timer.periodic(const Duration(seconds: 45), (_) {
       if (student != null) refreshAll();
     });
   }
@@ -331,6 +442,7 @@ class StudentService extends ChangeNotifier {
   Future<void> logout() async {
     _autoRefreshTimer?.cancel();
     _autoRefreshTimer = null;
+    stopAttendanceWatcher();
     student = null;
     assignments = [];
     grades = [];
@@ -346,6 +458,7 @@ class StudentService extends ChangeNotifier {
   @override
   void dispose() {
     _autoRefreshTimer?.cancel();
+    stopAttendanceWatcher();
     super.dispose();
   }
 }

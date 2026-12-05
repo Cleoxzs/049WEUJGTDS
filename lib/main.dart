@@ -5,12 +5,14 @@ import 'screens/role_selection_screen.dart';
 import 'screens/student/student_home_screen.dart';
 import 'screens/student/student_login_screen.dart';
 import 'screens/teacher_shell.dart';
+import 'services/resilient_http_overrides.dart';
 import 'services/student_service.dart';
 import 'services/teacher_service.dart';
 import 'theme/app_theme.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
+  ResilientHttpOverrides.install();
   runApp(const PortalSekolahApp());
 }
 
